@@ -37,6 +37,7 @@ static const struct { const char* id; const char* name; const char* help; Bindin
     {"undo", "Undo", "Undoes the last change to the path.", {}},
     {"pov_toggle", "POV HUD on/off", "DemoTools2's POV HUD.", {}},
     {"record_path", "Record path / stop", "Records the path to MP4 (same video settings as the Record tab); again to stop.", {}},
+    {"free_record", "Record anything / stop", "The standalone recorder (Free record page): starts recording whatever is on screen; again to stop.", {}},
 };
 
 const char* Name(Action a) { return a >= 0 && a < Count ? kInfo[a].name : "?"; }
@@ -200,6 +201,10 @@ static void Run(Action a) {
         Note("recording the path");
         break;
     }
+    case FreeRecord:
+        Note(Record::Free::Running() ? "stopping the recording" : "starting the recording");
+        Record::Free::Toggle();
+        break;
     default: break;
     }
 }

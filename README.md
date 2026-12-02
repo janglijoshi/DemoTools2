@@ -47,6 +47,8 @@ Cinematics are explained [further down](#record-kill-clips).
 | 🎯 **Only your guns** | Only guns the player owns change; a gun picked up from someone else keeps its skin |
 | 🕰️ **Older demos** | Works with demos recorded on earlier CS2 versions |
 | 🎞️ **Record** | Every kill of one player, found in the demo file, recorded by itself to MP4 with motion blur (one file per clip and/or all joined), 4:3 stretched to 16:9 |
+| ⏺️ **Free record** | Record anything - a demo, a match, the menu - with one key: any frame rate, MP4 / MOV / MKV / AVI / PNG, with or without sound |
+| 💀 **Kill feed** | While a player's POV is recorded: only their death notices, your colours and display time |
 | 🎬 **Cinematics** | Build a campath with the demo paused and let DemoTools2 time it; hotkeys, orbit and dolly moves, HLAE campath files, and recording the path to MP4 |
 | 🎥 **Camera** | Follow a player or bolt the camera to their gun, head or grenade, live calcs and presets (beta) |
 | 🩺 **Status** | After a CS2 or HLAE update, it shows what works and switches off what doesn't |
@@ -57,13 +59,24 @@ Cinematics are explained [further down](#record-kill-clips).
   <img src="docs/menu-cinematics.png" alt="Cinematics page: a five-point campath sequence on a top-down map, with auto timing and the selected point's settings" width="49%">
   <img src="docs/menu-status.png" alt="Status page: 13 parts working, none limited or off" width="49%">
 </p>
-<p align="center"><sub>The 2.0 window: pick a page in the sidebar. Skins, Record, Cinematics and Status shown.</sub></p>
+<p align="center"><sub>Pick a page in the sidebar. Skins, Record, Cinematics and Status shown.</sub></p>
 
-## 🆕 New in 2.2: fixes
+## 🆕 New in 2.2: Free record, DTRecord like HLAE, fixes
 
-* DemoTools2's console commands now run unrestricted, like HLAE's own, so CS2 can't drop HLAE's `mirv_streams`
-  commands that the **HLAE** recorder sends. The HLAE recorder also finds the clip's video in the take's `screen`
-  folder first. See the [changelog](CHANGELOG.md).
+* **Free record** (new page): records whatever CS2 shows - a demo, a match, the menu - from **Start** to **Stop**,
+  with **one key** to start and stop. Any frame rate (1-1000), motion blur, MP4 (H.264, H.265, NVIDIA NVENC), MOV
+  (ProRes 422 HQ / 4444), MKV lossless, AVI (lossless Huffyuv or uncompressed), PNG sequence or your own ffmpeg options, with or without game sound - with
+  HLAE or DTRecord. See [Free record](#free-record-record-anything).
+* **DTRecord records exactly like HLAE**: the game at a fixed step, every frame recorded, and the game sound is CS2's
+  own movie sound written frame by frame in the same pass (as HLAE's `startMovieWav`) - no real-time pass, no second
+  pass.
+* **POV HUD radar**: only shows the enemies the watched player's team has spotted, like their own radar.
+* **Knife icons in the HUD**: the weapon list on the right shows the knife you gave the player, not the default one.
+* **Kill feed while recording a POV**: only that player's death notices, your colours and timing - in every recorder.
+  See [Kill feed](#kill-feed-while-recording-a-pov).
+* **Camera (beta)**: attach points other than the muzzle no longer shake, and **Stay on this gun** works.
+* DemoTools2's console commands run unrestricted, like HLAE's own, so CS2 doesn't drop the ones it sends to HLAE or
+  to CS2's settings. See the [changelog](CHANGELOG.md).
 
 ## 🆕 New in 2.1: HLAE-update proof
 
@@ -213,20 +226,72 @@ pick is used; your choice is remembered in `DemoTools2-record.cfg`.
 | **HLAE** | HLAE's `mirv_streams` (ffmpeg, HLAE's sampler for motion blur, game sound as WAV). If HLAE takes the commands but records nothing (an HLAE build not updated for a new CS2), DemoTools2 notices within a few seconds, stops and tells you to switch to DTRecord. If CS2 crashed while HLAE started recording, the next session starts on DTRecord and says why. |
 | **DTRecord** | DemoTools2's own recorder. It doesn't use HLAE's recording at all, so it works with an HLAE build that isn't updated for the newest CS2. It reads the picture CS2 shows from DirectX 11, blends the motion-blur samples itself, and pipes the frames into ffmpeg. |
 
-**Game sound** (CS2's own sound only, through Windows' per-process loopback; needs Windows 10 version 2004 or newer)
-can be recorded two ways, under **Sound**:
-
-| Sound | How |
-|---|---|
-| **With the picture** (default) | Each clip plays **once**, in real time. Every frame CS2 shows is timed, the video is built at your frame rate from them, the sound is recorded at the same time on the same clock, and both are joined into one MP4. Motion blur blends the frames CS2 shows in each video frame's time, so it is smoother the higher CS2's FPS (300 FPS, 60 fps video, blur amount 0.5: 2-3 frames). |
-| **Second pass** | The picture first, the game at a fixed step with DTRecord's exact motion blur (4-32 samples), then the same ticks again in real time for the sound; joined into one MP4. |
-
-Untick **Game sound** for picture only. While it records sound, `snd_mute_losefocus` is set to 0 so the sound keeps
-playing while the DemoTools2 window has the focus. Its working files go to `dt2_takes` in the recordings folder and
-are removed once each clip is finished. If joining picture and sound fails, the sound is kept next to the clip and
-ffmpeg's message is in `<clip>.mp4.join.log`.
+Both recorders work the same way. The game runs at a fixed step (frame rate x blur samples), every frame is recorded,
+the motion blur blends the samples of each frame, and **Game sound** is CS2's own movie sound, written frame by
+frame in the same pass, so it is in exact sync. HLAE does that with `startMovieWav`; DTRecord runs CS2's own
+`startmovie ... wav` and sends the file to its own folder (nothing is written into CS2's folders). Untick **Game
+sound** for picture only. DTRecord's working files go to `dt2_takes` in the recordings folder and are removed once
+each clip is finished. If joining picture and sound fails, the sound is kept next to the clip and ffmpeg's message
+is in `<clip>.mp4.join.log`.
 
 DTRecord needs CS2 in **DirectX 11** mode, which is the default. With `-vulkan` in the launch options, use HLAE.
+
+## Kill feed while recording a POV
+
+Whenever a recorder records a player's POV - the Record tab's **POV with HUD**, *Record the path* / *Record from
+here* with the POV HUD on, or **Free record** while the demo shows a player - the kill feed (top right) can be made
+theirs. The settings are under **6. Kill feed** in the Record tab and **Kill feed** on the Free record page (the
+same settings):
+
+* **Only their kill feed**: their kills and their death stay, everyone else's are hidden; **Also kills they
+  assisted**.
+* **Highlight theirs as their own**: the red border and background a player sees for their own kills.
+* **Set the display time**: how long each death notice is displayed - **Display time** in seconds (0.5 to 300, type it
+  or use - / +, or the 3 / 5 / 8 / 12 / 20 s buttons) and **Their notices**, the seconds their own kills and death
+  stay (with *Highlight theirs as their own*). Off: the game's own time.
+* Colours: **CT names**, **T names**, **Their border**, **Background**, **Their background** (tick one to use your
+  colour, with transparency; unticked it is the game's).
+* **Try it now** shows it on the player the demo is watching, to tune it before recording.
+
+It is done through HLAE's `mirv_deathmsg` (HLAE draws the HUD; DemoTools2 sends the commands), so it needs HLAE
+loaded - which it is, as HLAE loads DemoTools2. While it is on it replaces any `mirv_deathmsg filter` of your own;
+when the recording ends the kill feed is the game's own again. Kept in `DemoTools2-killfeed.cfg`.
+
+## Free record (record anything)
+
+<p align="center"><img src="docs/menu-free.png" alt="The Free record page: Start recording, the start / stop key, and the recorder, frame rate, motion blur and format settings" width="820"></p>
+
+The **Free record** page is a recorder on its own: it records whatever CS2 shows - a demo (any view: POV, free
+camera, a campath), a live or offline match, the main menu - from **Start recording** until **Stop recording**. It
+isn't tied to demos or to the Record tab.
+
+* **Start / stop key**: set one key (mouse buttons work too) and it starts and stops the recording while CS2 is in
+  front, also with the DemoTools2 window closed. Or type `dt2_rec` in the console (`dt2_rec start`, `dt2_rec stop`).
+* **Recorder**: HLAE (`mirv_streams`, set up by DemoTools2) or DTRecord. Both work the same way: a fixed game step,
+  every frame recorded, game sound in exact sync. In a live online match CS2 may not allow a fixed step
+  (`host_framerate`); demos and offline games always do.
+* **Frame rate**: 24, 30, 60, 120, 240 or any number from 1 to 1000. **Motion blur**: 2-32 samples per frame and the
+  blur amount.
+* **Format**:
+
+  | Format | For |
+  |---|---|
+  | MP4 - H.264 | Plays everywhere, small files (quality: CRF). |
+  | MP4 - H.265 (HEVC) | Smaller at the same quality; slower, not every editor reads it. |
+  | MP4 - H.264 (NVIDIA NVENC) | Encoded on an NVIDIA graphics card; needs an ffmpeg built with NVENC. |
+  | MOV - ProRes 422 HQ / 4444 | Editing (Premiere, Resolve, After Effects, Vegas); big files. |
+  | MKV - lossless (FFV1) | Exactly what CS2 showed; huge; Resolve and ffmpeg read it. |
+  | AVI - lossless (Huffyuv) | Exactly what CS2 showed, in AVI (Vegas and older editors); huge. |
+  | AVI - uncompressed | Raw frames in AVI: opens in nearly every editor; enormous (about 6 GB a minute at 1080p60). |
+  | PNG image sequence | One PNG per frame in a folder, the sound as a WAV next to it. |
+  | Custom | Your own ffmpeg output options and file extension. |
+
+* **Game sound** on or off, **Stretch 4:3 to 16:9**.
+* **Output**: `recordings\free` next to the DLL, or a folder you choose; files are named `rec_<date>_<time>` (the
+  name before the date can be changed). Settings are kept in `DemoTools2-freerec.cfg`.
+
+While it records, the Record tab can't start (and the other way round). DTRecord needs ffmpeg (found the same way as
+for the Record tab).
 
 ## Cinematics (campaths)
 
@@ -270,7 +335,7 @@ The path doesn't need demo ticks for this: any path works, made anywhere in the 
 Build a shot without opening the menu: the **Hotkeys** list in the Cinematics tab (they work while CS2 is in front).
 Defaults: **F6** add point, **F7** remove point, **Shift+F7** clear points, **F8** generate, **Shift+F8** generate and
 preview, **F9** preview / stop, **F10** path on/off, **F11** go to the path's start. Start at this tick, add key (path
-keys), undo and POV HUD on/off can be given keys too. Click a key to change it (Esc: keep), **Unbind** removes it; **Unbind all** and **Default keys** reset the list. Each one
+keys), undo, POV HUD on/off, record path and **Record anything / stop** (the Free record page) can be given keys too. Click a key to change it (Esc: keep), **Unbind** removes it; **Unbind all** and **Default keys** reset the list. Each one
 confirms in CS2's console. Saved in `DemoTools2-hotkeys.cfg`.
 
 ### Path keys (live)
@@ -331,9 +396,11 @@ like a camera bolted on (not a camera that follows):
    camera in front of the part looking back, e.g. a camera on the muzzle filming the player's face; *Looking forward*
    looks the way the part points. *Smooth* above 0 takes out shake.
 4. Save the result under **Presets** to use it in other demos.
-5. **Stay on this gun** (gun parts, on by default): the camera stays on the gun that was in their hand when you
-   pressed **Attach camera** - also when they switch to a pistol, knife or grenade and the gun is holstered on their
-   back. A new gun only once that one is gone or someone else has it. Off: always the gun in their hand.
+5. **Stay on this gun** (gun parts, on by default): the camera stays with the gun that was in their hand when you
+   pressed **Attach camera**. CS2 doesn't draw a gun that isn't in the hand, so while they hold a pistol, knife or
+   grenade the camera keeps its place on their hand, as if the gun were still there, and goes back on the gun when
+   they take it out. A new gun only once that one is gone or someone else has it. Off: always on whatever is in
+   their hand.
 6. **Points on the mount** make the mounted camera move: pause, place it, **Add point here**; go to a later moment,
    place it again, add the next. With **Glide through the points** on, it glides between them as the demo plays,
    still bolted to the part (e.g. sliding along the barrel and turning round to the player's face). While the demo is

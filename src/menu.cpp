@@ -12,6 +12,7 @@
 #include "viewmodel.h"
 #include "record.h"
 #include "hotkeys.h"
+#include "killfeed.h"
 #include <windows.h>
 #include <commdlg.h>
 #include "catalog.gen.h"
@@ -24,6 +25,7 @@
 
 #include <algorithm>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <cstdarg>
 #include <cmath>
 #include <cctype>
@@ -877,9 +879,10 @@ static void AttachPanel() {
         if (kind == "att" || kind == "gun") {
             if (Ui::Toggle("Stay on this gun", &g_atKeepGun)) changed = true;
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("On: the camera stays on the gun that was in their hand when you pressed Attach camera,\n"
-                                  "also when they switch to another weapon and it is holstered on their back.\n"
-                                  "Off: always the gun in their hand.");
+                ImGui::SetTooltip("On: the camera stays with the gun that was in their hand when you pressed Attach camera.\n"
+                                  "When they switch to a knife or grenade (CS2 doesn't draw a holstered gun), the camera keeps\n"
+                                  "its place on their hand, as if the gun were still there, and goes back on the gun when it is.\n"
+                                  "Off: always on whatever is in their hand.");
         }
     }
     ImGui::SetNextItemWidth(-1);
@@ -1995,40 +1998,21 @@ static void VideoSettings(bool killClips) {
                 const std::string warn = Record::HlaeWarning();
                 if (!warn.empty()) ImGui::TextColored(Ui::kWarn, "%s", warn.c_str());
             } else Hint("Records with DTRecord, DemoTools2's own recorder (HLAE's recording isn't used).");
-            if (Record::set.recorder == Record::Rec_DTRecord) {
-                if (Ui::Toggle("Game sound", &Record::set.sound)) Record::SaveSettings();
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Records CS2's own sound into the clips (Windows 10 version 2004 or newer).\n"
-                                      "Off: clips without sound.");
-                if (Record::set.sound) {
-                    static const char* kPass[] = {"With the picture", "Second pass"};
-                    int sel = Record::set.samePass ? 0 : 1;
-                    CpLabel("Sound");
-                    if (Ui::Segmented("##rc_pass", kPass, 2, &sel)) {
-                        Record::set.samePass = sel == 0;
-                        Record::SaveSettings();
-                    }
-                    if (Record::set.samePass)
-                        Hint("Each clip plays once in real time; picture and sound are recorded together and saved as one MP4. "
-                             "Motion blur blends the frames CS2 shows, so it is smoother the higher CS2's FPS.");
-                    else
-                        Hint("The picture is recorded at a fixed game step (exact motion blur), then the clip plays again in "
-                             "real time for the sound; both are joined into one MP4.");
-                }
-            }
+            if (use == "DTRecord")
+                Hint("Records exactly like HLAE: the game runs at a fixed step (frame rate x blur samples), every frame is "
+                     "recorded, and the game sound is CS2's own movie sound, written frame by frame in the same pass.");
         }
+        if (Ui::Toggle("Game sound", &Record::set.sound)) g_rcSaveRecorder = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("CS2's own game sound in the clips (HLAE: startMovieWav; DTRecord the same way).\n"
+                              "Off: clips without sound.");
         Ui::Toggle("Motion blur", &Record::set.blur);
         ImGui::PushItemWidth(-Ui::S(130));
         static const char* kFps[] = {"30", "60", "120"};
         int fpsSel = Record::set.fps <= 30 ? 0 : Record::set.fps >= 120 ? 2 : 1;
         CpLabel("Frame rate");
         if (Ui::Segmented("##rc_fps", kFps, 3, &fpsSel)) Record::set.fps = fpsSel == 0 ? 30 : fpsSel == 2 ? 120 : 60;
-        const bool realTime = Record::set.recorder == Record::Rec_DTRecord && Record::set.sound && Record::set.samePass;
-        if (Record::set.blur && realTime) {
-            ImGui::SliderFloat("Blur amount", &Record::set.blurAmount, 0.1f, 1.f, "%.2f");
-            Hint("Recording in real time: the blur blends the frames CS2 shows in each video frame's time - the higher CS2's FPS, "
-                 "the more frames (300 FPS, 60 fps video, amount 0.5: 2-3). For the exact fixed-step blur, set Sound to Second pass.");
-        } else if (Record::set.blur) {
+        if (Record::set.blur) {
             static const char* kSmp[] = {"4", "8", "16", "32"};
             int smpSel = Record::set.samples <= 4 ? 0 : Record::set.samples <= 8 ? 1 : Record::set.samples <= 16 ? 2 : 3;
             CpLabel("Blur samples");
@@ -2053,6 +2037,75 @@ static void VideoSettings(bool killClips) {
         }
     }
 
+}
+
+// ------------------------------------------------------------------ Kill feed (every recorder)
+static ULONGLONG g_kfSaveAt = 0;
+static void KillFeedPanel(const char* id) {
+    ImGui::PushID(id);
+    std::string why;
+    const bool can = KillFeed::Available(&why);
+    if (!can) ImGui::TextColored(Ui::kWarn, "Not available: %s.", why.c_str());
+    ImGui::BeginDisabled(!can);
+    bool save = false;
+    {
+        std::lock_guard<std::mutex> g(KillFeed::lock);
+        KillFeed::Settings& s = KillFeed::set;
+        if (Ui::Toggle("Only their kill feed while recording their POV", &s.on)) save = true;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Their kills and their death stay in the kill feed (top right); everyone else's are hidden.\n"
+                              "Used by every recorder whenever a player's POV is recorded.");
+        if (s.on && Ui::Toggle("Also kills they assisted", &s.assists)) save = true;
+        if (Ui::Toggle("Highlight theirs as their own", &s.highlight)) save = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Their notices get the red border and background a player sees for their own kills.");
+        // how long each death notice is displayed
+        if (Ui::Toggle("Set the display time", &s.ownTime)) save = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("How long each death notice stays in the kill feed. Off: the game's own time.");
+        if (s.ownTime) {
+            ImGui::PushItemWidth(-Ui::S(170));
+            if (ImGui::InputFloat("Display time (s)##kfall", &s.lifetime, 0.5f, 1.f, "%.1f")) { s.lifetime = std::clamp(s.lifetime, 0.5f, 300.f); save = true; }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Seconds every death notice is displayed (0.5 - 300). Type a number or use - / +.");
+            ImGui::BeginDisabled(!s.highlight);
+            if (ImGui::InputFloat("Their notices (s)##kfown", &s.lifetimeLocal, 0.5f, 1.f, "%.1f")) { s.lifetimeLocal = std::clamp(s.lifetimeLocal, 0.5f, 300.f); save = true; }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                ImGui::SetTooltip(s.highlight ? "Seconds the recorded player's own notices (their kills, their death) are displayed."
+                                              : "Needs \"Highlight theirs as their own\" (that is how HLAE knows which notices are theirs).");
+            ImGui::PopItemWidth();
+            static const float kQuick[] = {3, 5, 8, 12, 20};
+            for (int i = 0; i < 5; ++i) {
+                if (i) ImGui::SameLine();
+                char l[24];
+                std::snprintf(l, sizeof l, "%.0f s##kfq%d", kQuick[i], i);
+                if (ImGui::SmallButton(l)) { s.lifetime = s.lifetimeLocal = kQuick[i]; save = true; }
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Both display times at once.");
+        }
+        static const char* kNames[5] = {"CT names", "T names", "Their border", "Background", "Their background"};
+        KillFeed::Color* cols[5] = {&s.ct, &s.t, &s.border, &s.background, &s.backgroundLocal};
+        if (ImGui::BeginTable("##kfcol", 2, ImGuiTableFlags_SizingStretchSame)) {
+            for (int i = 0; i < 5; ++i) {
+                ImGui::TableNextColumn();
+                ImGui::PushID(i);
+                if (ImGui::Checkbox("##use", &cols[i]->use)) save = true;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip(cols[i]->use ? "Your colour (untick: the game's)" : "The game's colour (tick: your own)");
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!cols[i]->use);
+                if (ImGui::ColorEdit4(kNames[i], cols[i]->rgba, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_AlphaBar | ImGuiColorEditFlags_AlphaPreviewHalf))
+                    save = true;
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+    }
+    bool tryIt = KillFeed::PreviewOn();
+    if (Ui::Toggle("Try it now (the player the demo watches)", &tryIt)) KillFeed::Preview(0, tryIt);
+    ImGui::EndDisabled();
+    Hint("Through HLAE's mirv_deathmsg; the kill feed is the game's again when the recording (or the try) ends.");
+    if (save) g_kfSaveAt = GetTickCount64() + 400;
+    if (g_kfSaveAt && GetTickCount64() >= g_kfSaveAt) { g_kfSaveAt = 0; KillFeed::Save(); }
+    ImGui::PopID();
 }
 
 static void RecordLeft() {
@@ -2127,6 +2180,9 @@ static void RecordLeft() {
 
     Section("5. Video");
     VideoSettings(true);
+
+    Section("6. Kill feed");
+    KillFeedPanel("rec");
 
     Section("Output");
     {
@@ -2294,6 +2350,232 @@ static void RecordTab() {
     ImGui::EndChild();
 }
 
+// ------------------------------------------------------------------ Free record tab (the standalone recorder)
+static ULONGLONG g_freeSaveAt = 0;
+static std::string PickFolder(const char* title) {
+    char path[MAX_PATH] = "";
+    BROWSEINFOA bi{};
+    bi.lpszTitle = title;
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST id = SHBrowseForFolderA(&bi);
+    if (!id) return "";
+    const bool ok = SHGetPathFromIDListA(id, path) != 0;
+    CoTaskMemFree(id);
+    return ok ? path : "";
+}
+
+static void FreeLeft() {
+    const Record::Free::State st = Record::Free::Status();
+    Record::Free::Settings s;
+    {
+        std::lock_guard<std::mutex> g(Record::lock);
+        s = Record::Free::set;
+    }
+    std::string note;
+    const std::string problem = st.running ? std::string() : Record::Free::Check(s, &note);
+
+    // what it is doing
+    {
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float r = Ui::S(7);
+        const ImVec4 col = st.running ? Ui::kBad : problem.empty() ? Ui::kGood : Ui::kWarn;
+        const float pulse = st.running ? 0.55f + 0.45f * (float)std::fabs(std::sin(ImGui::GetTime() * 3.0)) : 1.f;
+        ImGui::GetWindowDrawList()->AddCircleFilled(ImVec2(p.x + r, p.y + ImGui::GetTextLineHeight() * 0.75f), r, Ui::Col(col, pulse), 20);
+        ImGui::Dummy(ImVec2(r * 2 + Ui::S(6), 0));
+        ImGui::SameLine();
+        ImGui::PushFont(Ui::bold, ImGui::GetStyle().FontSizeBase * 1.35f);
+        if (st.running) {
+            const int t = (int)st.seconds;
+            ImGui::Text("Recording  %02d:%02d", t / 60, t % 60);
+        } else ImGui::TextUnformatted(problem.empty() ? "Ready" : "Can't record yet");
+        ImGui::PopFont();
+    }
+    if (st.running) Hint("%s - %s", st.recorder.c_str(), st.file.c_str());
+    else if (!problem.empty()) ImGui::TextColored(Ui::kWarn, "%s.", problem.c_str());
+    else if (!note.empty()) Hint("%s", note.c_str());
+    ImGui::Dummy(ImVec2(0, Ui::S(4)));
+    {
+        const ImVec2 size(-1, Ui::S(44));
+        if (st.running) {
+            ImGui::PushStyleColor(ImGuiCol_Button, Ui::kBad);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(Ui::kBad.x * 1.1f, Ui::kBad.y * 1.1f, Ui::kBad.z * 1.1f, 1.f));
+            if (ImGui::Button("Stop recording", size)) Record::Free::Stop();
+            ImGui::PopStyleColor(2);
+        } else {
+            ImGui::BeginDisabled(!problem.empty());
+            if (Ui::PrimaryButton("Start recording", size)) Record::Free::Start();
+            ImGui::EndDisabled();
+        }
+    }
+
+    // the one key
+    Section("Start / stop key");
+    {
+        Hotkeys::Action capturing = Hotkeys::Count;
+        const bool cap = Hotkeys::Capturing(capturing);
+        const bool mine = cap && capturing == Hotkeys::FreeRecord;
+        if (mine) Hotkeys::Capture();
+        const Hotkeys::Binding b = Hotkeys::Get(Hotkeys::FreeRecord);
+        const std::string label = mine ? std::string("Press a key...") : b.vk ? Hotkeys::KeyText(b) : std::string("Set a key");
+        if (ImGui::Button((label + "##frkey").c_str(), ImVec2(-Ui::S(84), 0)) && !cap) Hotkeys::BeginCapture(Hotkeys::FreeRecord);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click, then press the key (mouse buttons work too). Esc cancels, Backspace clears.");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!b.vk);
+        if (ImGui::Button("Unbind##frkey", ImVec2(-1, 0))) Hotkeys::Set(Hotkeys::FreeRecord, Hotkeys::Binding{});
+        ImGui::EndDisabled();
+        Hint("One key starts and stops it, while CS2 is in front - also with this window closed. In the console: dt2_rec.");
+    }
+
+    // what came out
+    Section("Saved");
+    if (!st.post.empty()) {
+        ImGui::PushTextWrapPos(0);
+        ImGui::TextColored(Ui::kMuted, "%s", st.post.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    if (st.done.empty()) Hint("Nothing recorded yet this session.");
+    for (size_t i = st.done.size(), shown = 0; i-- > 0 && shown < 6; ++shown) {
+        const std::string& f = st.done[i];
+        const size_t sl = f.find_last_of('\\');
+        ImGui::BulletText("%s", sl == std::string::npos ? f.c_str() : f.c_str() + sl + 1);
+    }
+    const std::string out = Record::Free::OutDir();
+    if (ImGui::Button("Open folder##fr", ImVec2(Ui::S(120), 0))) {
+        CreateDirectoryA((DllFolder() + "recordings").c_str(), nullptr);
+        CreateDirectoryA(out.c_str(), nullptr);
+        ShellExecuteA(nullptr, "open", out.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+}
+
+static void FreeRight() {
+    bool save = false;
+    const bool running = Record::Free::Running();
+    int gw = 0, gh = 0, sw = 0, sh = 0;
+    const bool known = Record::GameSize(gw, gh);
+    const bool narrow = known && Record::StretchSize(gw, gh, sw, sh);
+    std::string why;
+    int rec;
+    {
+        std::lock_guard<std::mutex> g(Record::lock);
+        rec = Record::Free::set.recorder;
+    }
+    const std::string use = Record::RecorderFor(rec, &why);   // outside the lock (it may look for ffmpeg)
+    const std::string warn = Record::HlaeWarning();
+    ImGui::BeginDisabled(running);
+    std::lock_guard<std::mutex> g(Record::lock);
+    Record::Free::Settings& s = Record::Free::set;
+
+    Section("Recorder");
+    {
+        static const char* kRec[] = {"HLAE", "DTRecord"};
+        if (Ui::Segmented("##fr_rec", kRec, 2, &s.recorder)) save = true;
+        if (use.empty()) ImGui::TextColored(Ui::kWarn, "Can't use it: %s.", why.c_str());
+        else if (s.recorder == Record::Rec_Hlae) {
+            Hint("HLAE's recording (mirv_streams), set up by DemoTools2.");
+            if (!warn.empty()) ImGui::TextColored(Ui::kWarn, "%s", warn.c_str());
+        } else Hint("DemoTools2's own recorder - works the same way as HLAE's, without needing HLAE's recording.");
+        Hint("Both record at a fixed game step (frame rate x blur samples): every frame is in the video, the game runs as fast "
+             "as it can record. In a live online match CS2 may not allow that - demos and offline games always do.");
+    }
+
+    Section("Video");
+    ImGui::PushItemWidth(-Ui::S(130));
+    {
+        CpLabel("Frame rate");
+        static const int kQuick[] = {24, 30, 60, 120, 240};
+        for (int i = 0; i < 5; ++i) {
+            if (i) ImGui::SameLine();
+            char l[16];
+            std::snprintf(l, sizeof l, "%d##frq", kQuick[i]);
+            const bool on = s.fps == kQuick[i];
+            if (on) ImGui::PushStyleColor(ImGuiCol_Button, Ui::kAccent);
+            if (on) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.09f, 0.11f, 1.f));
+            if (ImGui::Button(l, ImVec2(Ui::S(48), 0))) { s.fps = kQuick[i]; save = true; }
+            if (on) ImGui::PopStyleColor(2);
+        }
+        if (ImGui::InputInt("Custom fps", &s.fps, 1, 10)) { s.fps = std::clamp(s.fps, 1, 1000); save = true; }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Any frame rate from 1 to 1000.");
+    }
+    if (Ui::Toggle("Motion blur", &s.blur)) save = true;
+    if (s.blur) {
+        static const char* kSmp[] = {"2", "4", "8", "16", "32"};
+        int sel = s.samples <= 2 ? 0 : s.samples <= 4 ? 1 : s.samples <= 8 ? 2 : s.samples <= 16 ? 3 : 4;
+        CpLabel("Blur samples");
+        if (Ui::Segmented("##fr_smp", kSmp, 5, &sel)) { s.samples = 2 << sel; save = true; }
+        ImGui::SliderFloat("Blur amount", &s.blurAmount, 0.1f, 1.f, "%.2f");
+        if (ImGui::IsItemDeactivatedAfterEdit()) save = true;
+        Hint("The game runs at %d steps a second; each video frame blends %d of them.", s.fps * s.samples, s.samples);
+    }
+    if (Ui::Toggle("Stretch 4:3 to 16:9", &s.stretch)) save = true;
+    if (s.stretch && known) Hint(narrow ? "CS2 is %dx%d: stretched to %dx%d." : "CS2 is %dx%d (wide): nothing to stretch.", gw, gh, sw, sh);
+
+    Section("Format");
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::BeginCombo("##fr_fmt", Record::Free::FormatName(s.format))) {
+        for (int i = 0; i < Record::Free::F_Count; ++i) {
+            const int f = Record::Free::FormatOrder(i);
+            if (ImGui::Selectable(Record::Free::FormatName(f), s.format == f)) { s.format = f; save = true; }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", Record::Free::FormatHelp(f));
+        }
+        ImGui::EndCombo();
+    }
+    Hint("%s", Record::Free::FormatHelp(s.format));
+    if (Record::Free::FormatUsesQuality(s.format)) {
+        ImGui::SliderInt("Quality (CRF)", &s.crf, 10, 35, "%d");
+        if (ImGui::IsItemDeactivatedAfterEdit()) save = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Lower = better and bigger files. 18 looks clean.");
+    }
+    if (s.format == Record::Free::F_Custom) {
+        char opt[512], ext[16];
+        std::snprintf(opt, sizeof opt, "%s", s.customOptions.c_str());
+        std::snprintf(ext, sizeof ext, "%s", s.customExt.c_str());
+        if (ImGui::InputText("ffmpeg options", opt, sizeof opt)) { s.customOptions = opt; save = true; }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Output options for ffmpeg, without the file name - e.g. -c:v libx264 -preset slow -crf 16 -pix_fmt yuv420p");
+        if (ImGui::InputText("Extension", ext, sizeof ext)) { s.customExt = ext; save = true; }
+    }
+    if (Ui::Toggle("Game sound", &s.sound)) save = true;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("CS2's own sound, recorded frame by frame with the picture (as HLAE does).");
+    ImGui::PopItemWidth();
+
+    Section("Output");
+    {
+        const std::string dir = s.outDir.empty() ? DllFolder() + "recordings\\free" : s.outDir;
+        Hint("%s", dir.c_str());
+        if (ImGui::Button("Choose folder##fr", ImVec2(Ui::S(130), 0))) {
+            const std::string p = PickFolder("Where the recordings go");
+            if (!p.empty()) { s.outDir = p; save = true; }
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(s.outDir.empty());
+        if (ImGui::Button("Default##fr", ImVec2(Ui::S(90), 0))) { s.outDir.clear(); save = true; }
+        ImGui::EndDisabled();
+        char pre[64];
+        std::snprintf(pre, sizeof pre, "%s", s.prefix.c_str());
+        ImGui::SetNextItemWidth(-Ui::S(130));
+        if (ImGui::InputText("File name", pre, sizeof pre)) { s.prefix = pre; save = true; }
+        Hint("Files are named %s_<date>_<time>.", s.prefix.empty() ? "rec" : s.prefix.c_str());
+    }
+    ImGui::EndDisabled();
+    if (running) Hint("Settings can be changed after this recording.");
+    if (save) g_freeSaveAt = GetTickCount64() + 400;
+}
+
+static void FreeTab() {
+    if (g_freeSaveAt && GetTickCount64() >= g_freeSaveAt) { g_freeSaveAt = 0; Record::Free::Save(); }
+    const float h = ImGui::GetContentRegionAvail().y;
+    ImGui::BeginChild("##freeleft", ImVec2(std::clamp(ImGui::GetContentRegionAvail().x * 0.42f, Ui::S(340), Ui::S(440)), h), ImGuiChildFlags_Borders);
+    Ui::SmoothScroll();
+    FreeLeft();
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("##freeright", ImVec2(0, h), ImGuiChildFlags_Borders);
+    Ui::SmoothScroll();
+    FreeRight();
+    Section("Kill feed");
+    KillFeedPanel("free");
+    ImGui::EndChild();
+}
+
 // ------------------------------------------------------------------ Status tab
 // What was found in this CS2 build. After a CS2 or HLAE update, parts that weren't found switch themselves off and say
 // so here; the menu and everything else keep working.
@@ -2357,7 +2639,7 @@ static void StatusTab() {
 }
 
 // ------------------------------------------------------------------ the window
-enum Page { Page_Camera, Page_Cinematics, Page_Record, Page_Skins, Page_Status, Page_Count };
+enum Page { Page_Camera, Page_Cinematics, Page_Record, Page_Free, Page_Skins, Page_Status, Page_Count };
 static int g_page = Page_Skins;
 
 static void SkinsPage() {
@@ -2436,6 +2718,7 @@ static void Sidebar(int offCount, int limitedCount) {
         {Page_Camera, Ui::Icon_Camera, "Camera", "Follow and attach"},
         {Page_Cinematics, Ui::Icon_Cinematics, "Cinematics", "Smooth campaths"},
         {Page_Record, Ui::Icon_Record, "Record", "Kill clips to MP4"},
+        {Page_Free, Ui::Icon_FreeRec, "Free record", "Anything, one key"},
         {Page_Skins, Ui::Icon_Skins, "Skins", "Finishes and knives"},
         {Page_Status, Ui::Icon_Status, "Status", "This CS2 build"},
     };
@@ -2450,8 +2733,9 @@ static void Sidebar(int offCount, int limitedCount) {
             else if (limitedCount) { badge = limitedCount; bc = Ui::kWarn; }
         }
         if (it.page == Page_Record && Record::Status().running) { badge = 1; bc = Ui::kBad; }
+        if (it.page == Page_Free && Record::Free::Running()) { badge = 1; bc = Ui::kBad; }
         if (Ui::NavItem(id, it.icon, it.label, it.sub, g_page == it.page, badge, bc)) g_page = it.page;
-        if (it.page == Page_Record && badge && ImGui::IsItemHovered()) ImGui::SetTooltip("Recording now");
+        if ((it.page == Page_Record || it.page == Page_Free) && badge && ImGui::IsItemHovered()) ImGui::SetTooltip("Recording now");
     }
     ImGui::PopStyleVar();
 
@@ -2517,11 +2801,12 @@ void Draw(bool fillWindow) {
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
     {
-        static const char* kTitle[] = {"Camera", "Cinematics", "Record", "Skins", "Status"};
+        static const char* kTitle[] = {"Camera", "Cinematics", "Record", "Free record", "Skins", "Status"};
         static const char* kSub[] = {
             "Follow a player or bolt the camera to a part of them. Every move is a dt2_calc you can change live.",
             "Build a campath with the demo paused, let DemoTools2 time it, then preview and record it.",
             "Every kill of one player in the demo you are watching, with motion blur, saved as MP4.",
+            "Record whatever CS2 shows - a demo, a match, the menu - from Start to Stop, at any frame rate, in the format you choose.",
             "Give any player any finish, knife, gloves or agent. Saved per player and used in every demo.",
             "What DemoTools2 found in this CS2 build."};
         const bool beta = g_page == Page_Camera;
@@ -2533,6 +2818,7 @@ void Draw(bool fillWindow) {
         case Page_Camera: CameraTab(); break;
         case Page_Cinematics: CinematicsTab(); break;
         case Page_Record: RecordTab(); break;
+        case Page_Free: FreeTab(); break;
         case Page_Status: StatusTab(); break;
         default: SkinsPage(); break;
     }

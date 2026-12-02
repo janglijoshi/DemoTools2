@@ -91,6 +91,9 @@ static Vec3 ToAngles(const Mat& m) {
 }
 static Vec3 Mul(const Mat& m, Vec3 v) { return m.f * v.x + m.l * v.y + m.u * v.z; }   // local (fwd, left, up) -> world
 static Mat MulM(const Mat& a, const Mat& b) { return {Mul(a, b.f), Mul(a, b.l), Mul(a, b.u)}; }
+static float Dot3(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static Vec3 MulT(const Mat& m, Vec3 v) { return {Dot3(m.f, v), Dot3(m.l, v), Dot3(m.u, v)}; }       // world -> local (fwd, left, up)
+static Mat MulMT(const Mat& a, const Mat& b) { return {MulT(a, b.f), MulT(a, b.l), MulT(a, b.u)}; }   // a^-1 * b (a is a rotation)
 static Vec3 LookAt(Vec3 from, Vec3 to) {
     Vec3 d = to - from;
     float xy = std::sqrt(d.x * d.x + d.y * d.y);
@@ -146,6 +149,7 @@ static bool EntOk(void* e) { return e && Readable(e, 0x100); }
 static bool EntityView(void* e, View& v) {
     void* node = Game::SceneNode(e);
     if (!node) return false;
+    Game::Freshen(e);   // its position as of now, not from whenever CS2 last worked it out
     v.pos = Get<Vec3>(node, F.absOrigin);
     v.ang = Get<Vec3>(node, F.absRot);
     return std::isfinite(v.pos.x) && std::isfinite(v.pos.y) && std::isfinite(v.pos.z);
@@ -209,6 +213,13 @@ struct Node {
     float stateFov = 0;
     Vec3 lastTarget, dir;
     uint32_t lastHandle = 0;
+    // keptgun handle: whose gun, and whether it is out of their hand right now
+    void* owner = nullptr;
+    bool away = false;
+    // a view on a keptgun: where it sits relative to the owner's right hand, learnt while the gun is in hand
+    bool hasRel = false;
+    Vec3 relPos;
+    Mat relM;
 };
 static std::map<std::string, std::unique_ptr<Node>> g_nodes;   // by lower-case name
 static uint64_t g_frame = 1;
@@ -350,6 +361,8 @@ static bool EvalHandle(Node* n) {
     n->frame = g_frame;
     n->ok = false;
     n->ent = nullptr;
+    n->owner = nullptr;
+    n->away = false;
     const std::string& t = n->type;
     if (t == "index") {
         n->ent = Game::EntityAt((int)Num(n->args, 0, -1));
@@ -387,12 +400,16 @@ static bool EvalHandle(Node* n) {
                 w = Game::FromHandleExact(it->second);
                 if (w && Game::FromHandle(Get<uint32_t>(w, F.owner)) != pawn) w = nullptr;
             }
+            uint8_t* ws = Get<uint8_t*>(pawn, F.weaponServices);
+            void* active = Readable(ws + F.activeWeapon, 4) ? Game::FromHandle(Get<uint32_t>(ws, F.activeWeapon)) : nullptr;
             if (!w) {
-                uint8_t* ws = Get<uint8_t*>(pawn, F.weaponServices);
-                if (Readable(ws + F.activeWeapon, 4)) w = Game::FromHandle(Get<uint32_t>(ws, F.activeWeapon));
+                w = active;
                 if (w) g_keptGun[ph] = Game::HandleOf(w);
             }
             n->ent = w;
+            n->owner = pawn;
+            // CS2 doesn't draw a gun that isn't in the hand: its position means nothing then (see the views below)
+            n->away = w && w != active;
         }
     } else if (t == "viewmodel") {
         // The first-person gun of a player (only the player whose eyes the demo shows has one).
@@ -440,6 +457,42 @@ static void SmoothTo(Node* n, const View& target, float posTime, float angTime, 
     n->state.ang.z = n->state.ang.z + Wrap180(target.ang.z - n->state.ang.z) * ka;
 }
 
+// Views on a keptgun ("Stay on this gun"): while the gun is in the hand, where it sits relative to the right hand is
+// learnt; while they hold something else (CS2 doesn't draw a holstered gun, so it has no real position), the view
+// stays at that place on the hand - as if the gun were still there - and goes back to the gun when it is.
+static bool HandPose(void* pawn, Vec3& p, Mat& m) {
+    static const int idx = BoneIndex("hand_r");
+    float bp[3], bq[4];
+    if (!pawn || idx < 0 || !Game::Bone(pawn, idx, bp, bq)) return false;
+    p = {bp[0], bp[1], bp[2]};
+    m = FromQuat(bq);
+    return true;
+}
+static Node* KeptRef(Node* n) {
+    Node* h = Ref(n, 0, Kind::Handle);
+    return h && h->type == "keptgun" ? h : nullptr;
+}
+static bool KeptAway(Node* n, View& v) {
+    Node* h = KeptRef(n);
+    if (!h || !EvalHandle(h) || !h->away || !n->hasRel) return false;
+    Vec3 hp;
+    Mat hm;
+    if (!HandPose(h->owner, hp, hm)) return false;
+    v.pos = hp + Mul(hm, n->relPos);
+    v.ang = ToAngles(MulM(hm, n->relM));
+    return true;
+}
+static void KeptLearn(Node* n, const View& v) {
+    Node* h = KeptRef(n);
+    if (!h || h->away || !h->owner) return;
+    Vec3 hp;
+    Mat hm;
+    if (!HandPose(h->owner, hp, hm)) return;
+    n->relPos = MulT(hm, v.pos - hp);
+    n->relM = MulMT(hm, FromAngles(v.ang));
+    n->hasRel = true;
+}
+
 static bool EvalView(Node* n) {
     if (n->frame == g_frame) return n->ok;
     Busy busy(n);
@@ -453,12 +506,18 @@ static bool EvalView(Node* n) {
         v.ang = {Num(n->args, 3, 0), Num(n->args, 4, 0), Num(n->args, 5, 0)};
         n->ok = true;
     } else if (t == "origin" || t == "eye") {
-        void* e = RefEntity(n, 0);
-        n->ok = e && (t == "eye" ? EyeView(e, v) : EntityView(e, v));
+        if (t == "origin" && KeptAway(n, v)) n->ok = true;
+        else {
+            void* e = RefEntity(n, 0);
+            n->ok = e && (t == "eye" ? EyeView(e, v) : EntityView(e, v));
+            if (n->ok && t == "origin") KeptLearn(n, v);
+        }
     } else if (t == "attachment") {
         void* e = RefEntity(n, 0);
         float p[3], q[4];
-        if (e && n->args.size() > 1 && Game::Attachment(e, n->args[1].c_str(), p, q)) {
+        if (KeptAway(n, v)) {
+            n->ok = true;
+        } else if (e && n->args.size() > 1 && Game::Attachment(e, n->args[1].c_str(), p, q)) {
             v.pos = {p[0], p[1], p[2]};
             v.ang = ToAngles(FromQuat(q));
             n->ok = true;
@@ -472,6 +531,7 @@ static bool EvalView(Node* n) {
                         n->args[1].c_str(), Game::DesignerName(e) ? Game::DesignerName(e) : "?");
             }
         }
+        if (n->ok) KeptLearn(n, v);   // (does nothing while the gun is away)
     } else if (t == "bone") {
         void* e = RefEntity(n, 0);
         float p[3], q[4];

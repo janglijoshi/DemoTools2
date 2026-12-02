@@ -1018,12 +1018,46 @@ using LookupAttachmentFn = void (*)(void*, uint8_t*, const char*);
 using GetAttachmentFn = bool (*)(void*, uint8_t, float*);
 static LookupAttachmentFn g_lookupAtt = nullptr;
 static GetAttachmentFn g_getAtt = nullptr;
+// CS2 works out bones and positions lazily: a skeleton's world-space bones, and a scene node's position, are only
+// brought up to date when something asks for them through these (each takes the node's own lock). Its attachment
+// code calls them first; reading the memory without them gives the pose from whenever CS2 last needed it - often the
+// previous frame, which makes a camera bolted to a bone or a gun shake against the model drawn this frame.
+using NodeFn = void (*)(void*);
+static NodeFn g_freshBones = nullptr, g_freshAbs = nullptr;
+static ptrdiff_t g_absDirty = 0;   // the scene node's "position out of date" byte
 static void FindAttachments(const Text& t) {
     if (uint8_t* p = FindPattern(t, "E8 ?? ?? ?? ?? 0F B6 95 ?? ?? ?? ?? 84 D2 0F 84 ?? ?? ?? ?? 4C 8D 45 B0 48 8B CE E8 ?? ?? ?? ??")) {
         g_lookupAtt = (LookupAttachmentFn)(p + 5 + *(int32_t*)(p + 1));
         g_getAtt = (GetAttachmentFn)(p + 32 + *(int32_t*)(p + 28));
     }
     Log(g_getAtt ? "camera: attachments found" : "camera: attachments NOT found - 'attachment' calcs won't have a value");
+    // the attachment function jumps to the skeleton's; in that one:
+    //   mov rcx, rdi ; mov [rsp+x], rbp ; call <bring the bones up to date>
+    //   cmp byte ptr [rdi+<dirty>], 0 ; je ; mov rcx, rdi ; call <bring the node's position up to date>
+    uint8_t* skel = nullptr;
+    for (uint8_t* q = (uint8_t*)g_getAtt; g_getAtt && q < (uint8_t*)g_getAtt + 0x40 && !skel; ++q)
+        if (q[0] == 0xE9) skel = q + 5 + *(int32_t*)(q + 1);
+    for (uint8_t* q = skel; skel && q < skel + 0x140 && Readable(q, 20); ++q) {
+        if (!g_freshBones && q[0] == 0x48 && q[1] == 0x8B && q[2] == 0xCF && q[3] == 0x48 && q[4] == 0x89 && q[5] == 0x6C && q[6] == 0x24 && q[8] == 0xE8)
+            g_freshBones = (NodeFn)(q + 13 + *(int32_t*)(q + 9));
+        if (!g_freshAbs && q[0] == 0x80 && q[1] == 0xBF && q[6] == 0x00 && q[7] == 0x74 && q[9] == 0x48 && q[10] == 0x8B && q[11] == 0xCF && q[12] == 0xE8) {
+            g_absDirty = *(int32_t*)(q + 2);
+            g_freshAbs = (NodeFn)(q + 17 + *(int32_t*)(q + 13));
+        }
+    }
+    if (g_absDirty <= 0 || g_absDirty > 0x400) { g_freshAbs = nullptr; g_absDirty = 0; }
+    Log("camera: up-to-date bones %s, up-to-date positions %s (dirty flag +0x%x)", g_freshBones ? "found" : "NOT found (bone mounts may shake)",
+        g_freshAbs ? "found" : "NOT found (gun-body mounts may shake)", (unsigned)g_absDirty);
+}
+
+// The entity's bones and position as of now (see above). Game thread.
+void Freshen(void* entity) {
+    uint8_t* node = (uint8_t*)SceneNode(entity);
+    if (!node) return;
+    if (g_freshAbs && Readable(node + g_absDirty, 1) && node[g_absDirty]) g_freshAbs(node);
+    // only a node with a model has bones (as CS2's own code checks: the model handle and what it points to)
+    void** model = (void**)(node + O.skeleton_modelState + 0xA0);
+    if (g_freshBones && O.skeleton_modelState && Readable(model, 8) && *model && Readable(*model, 8) && **(void***)model) g_freshBones(node);
 }
 
 bool Attachment(void* entity, const char* name, float pos[3], float quat[4]) {
@@ -1044,6 +1078,7 @@ bool Bone(void* entity, int index, float pos[3], float quat[4]) {
     if (index < 0 || index > 255) return false;
     uint8_t* node = (uint8_t*)SceneNode(entity);
     if (!node) return false;
+    Freshen(entity);
     uint8_t* bones = Get<uint8_t*>(node, O.skeleton_modelState + 0x80);
     if (!Readable(bones + (size_t)index * 0x20, 0x20)) return false;
     float* b = (float*)(bones + (size_t)index * 0x20);
@@ -1055,6 +1090,35 @@ bool Bone(void* entity, int index, float pos[3], float quat[4]) {
 void* CvarSystem() {
     static void* cvar = Interface("tier0.dll", "VEngineCvar007");
     return cvar;
+}
+
+// A client.dll bool console variable's value byte. client.dll registers each one with
+//   lea rdx, [name] ; lea rcx, [the ConVar] ; call ...
+// the ConVar holds a pointer to its data at +8, and code reads the bool at data+0x58 (cmp byte ptr [rax+0x58], ...).
+// Checked: the byte must read 0 or 1, else nullptr (and the console command is the only way).
+uint8_t* ClientConVarBool(const char* name) {
+    const Text t = ClientText();
+    if (!t.start || !t.rdata) return nullptr;
+    const uint8_t* str = FindString(t, name);
+    if (!str) { Log("cvar %s: name not found in client.dll", name); return nullptr; }
+    uint8_t* conVar = nullptr;
+    int found = 0;
+    ForEachLea(t, str, [&](uint8_t* ins) {
+        // lea rdx, [name] followed by lea rcx, [the ConVar]
+        if (ins[0] != 0x48 || ins[2] != 0x15 || !Readable(ins + 7, 7)) return;
+        if (ins[7] != 0x48 || ins[8] != 0x8D || ins[9] != 0x0D) return;
+        uint8_t* cv = LeaTarget(ins + 7);
+        if (!conVar) conVar = cv;
+        else if (cv != conVar) ++found;   // two different ones: don't guess
+    });
+    if (!conVar || found) { Log("cvar %s: registration %s", name, conVar ? "ambiguous - not used" : "not found"); return nullptr; }
+    uint8_t* data = Readable(conVar + 8, 8) ? *(uint8_t**)(conVar + 8) : nullptr;
+    if (!data || !Readable(data + 0x58, 1) || data[0x58] > 1) {
+        Log("cvar %s: its value doesn't look like a bool (%s) - not used", name, data && Readable(data + 0x58, 1) ? "not 0/1" : "unreadable");
+        return nullptr;
+    }
+    Log("cvar %s: value found (now %u)", name, (unsigned)data[0x58]);
+    return data + 0x58;
 }
 
 ptrdiff_t viewOriginOff = 0, viewAnglesOff = 0, viewFovOff = 0;

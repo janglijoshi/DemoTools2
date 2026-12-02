@@ -45,6 +45,7 @@ extern volatile int g_gameBuild;              // CS2 build number (0 unknown), f
 // True when [p, p+size) is committed, readable memory. Used before following pointers we found by layout,
 // so a wrong guess after a game update logs an error instead of crashing CS2.
 bool Readable(const void* p, size_t size = 8);
+uint8_t* AllocNear(uint8_t* target);   // 64 executable bytes within 2 GB of target (for call redirects)
 double NowMs();                                   // a precise clock, in milliseconds
 void SlowCheck(const char* what, double ms);      // logs (at most every few seconds) when DemoTools2 took too long in a frame
 // Time spent per part, reported in the log every 5 s while it adds up to something noticeable.

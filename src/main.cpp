@@ -8,6 +8,9 @@
 #include "viewmodel.h"
 #include "record.h"
 #include "hotkeys.h"
+#include "hudicons.h"
+#include "killfeed.h"
+#include "moviewav.h"
 #include "game.h"
 #include "render.h"
 #include "skins.h"
@@ -55,6 +58,12 @@ static bool HookConfirmed(uintptr_t stage) {
 static uintptr_t hkFrameStage(void* self, uintptr_t stage, uintptr_t a3, uintptr_t a4) {
     if (!HookConfirmed(stage)) return g_oFrameStage(self, stage, a3, a4);
     Pov::OnFrameStage((int)stage);   // also puts everything back by itself when switched off
+    {
+        Step step("standalone recorder");
+        Record::Free::OnFrame();     // anywhere: demo, live or offline game, menu
+    }
+    if (!g_skinsOff) HudIcons::OnFrame();
+    KillFeed::OnFrame();
     const double t0 = NowMs();
     {
         Step step("camera set-up");
@@ -203,6 +212,13 @@ static DWORD WINAPI Start(LPVOID) {
         Viewmodel::Init();
         Record::Init();
         Hotkeys::Init();
+        MovieWav::Install();   // DTRecord's game sound (CS2's movie sound, sent to DemoTools2's folder)
+        KillFeed::Init();
+        if (!CrashedLastTime("hud-icons")) {
+            FirstRunBegin("hud-icons");
+            HudIcons::Init();
+            FirstRunEnd("hud-icons");
+        } else Log("HUD weapon list: knife icon fix off this session (CS2 crashed while setting it up last time)");
     }
     if (CrashedLastTime("frame-stage")) {
         g_skinsOff = true;

@@ -123,28 +123,6 @@ static uint8_t* FindFunction(uint8_t* code, size_t size) {
     return nullptr;
 }
 
-// Memory for the jump, within 2 GB of client.dll (a call rel32 has to reach it).
-static uint8_t* AllocNear(uint8_t* target) {
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    const uintptr_t gran = si.dwAllocationGranularity;
-    const uintptr_t lo = (uintptr_t)target > 0x70000000 ? (uintptr_t)target - 0x70000000 : gran;
-    const uintptr_t hi = (uintptr_t)target + 0x70000000;
-    for (uintptr_t a = ((uintptr_t)target & ~(gran - 1)) - gran; a > lo; a -= gran) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery((void*)a, &mbi, sizeof mbi)) continue;
-        if (mbi.State != MEM_FREE) { a = ((uintptr_t)mbi.AllocationBase & ~(gran - 1)); if (!a) break; continue; }
-        if (void* p = VirtualAlloc((void*)a, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) return (uint8_t*)p;
-    }
-    for (uintptr_t a = ((uintptr_t)target & ~(gran - 1)) + gran; a < hi; a += gran) {
-        MEMORY_BASIC_INFORMATION mbi;
-        if (!VirtualQuery((void*)a, &mbi, sizeof mbi)) continue;
-        if (mbi.State != MEM_FREE) { a = ((uintptr_t)mbi.BaseAddress + mbi.RegionSize - 1) & ~(gran - 1); continue; }
-        if (void* p = VirtualAlloc((void*)a, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) return (uint8_t*)p;
-    }
-    return nullptr;
-}
-
 static bool Install() {
     auto field = [](const char* name, ptrdiff_t& out) { return Game::SchemaField("C_CSPlayerPawn", name, out) && out > 0; };
     if (!field("m_flViewmodelOffsetX", g_fx) || !field("m_flViewmodelOffsetY", g_fy) || !field("m_flViewmodelOffsetZ", g_fz) ||

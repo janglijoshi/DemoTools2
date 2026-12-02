@@ -21,6 +21,7 @@ enum Action {
     Undo,
     PovToggle,       // DemoTools2's POV HUD on / off
     RecordPath,      // record the path / stop recording
+    FreeRecord,      // standalone recorder: start / stop (records anything)
     Count
 };
 

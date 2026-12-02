@@ -373,6 +373,12 @@ void DrawIcon(ImDrawList* dl, int icon, ImVec2 c, float size, ImU32 col) {
             dl->AddCircleFilled(c, h * 0.45f, col, 16);
             break;
         }
+        case Icon_FreeRec: {   // a screen with a record dot: records anything on it
+            dl->AddRect(ImVec2(c.x - h, c.y - h * 0.72f), ImVec2(c.x + h, c.y + h * 0.62f), col, S(2.f), 0, t);
+            dl->AddLine(ImVec2(c.x - h * 0.4f, c.y + h * 0.95f), ImVec2(c.x + h * 0.4f, c.y + h * 0.95f), col, t);
+            dl->AddCircleFilled(ImVec2(c.x, c.y - h * 0.05f), h * 0.3f, col, 14);
+            break;
+        }
         case Icon_Skins: {   // a cut gem
             const ImVec2 p[] = {ImVec2(c.x - h * 0.55f, c.y - h * 0.7f), ImVec2(c.x + h * 0.55f, c.y - h * 0.7f), ImVec2(c.x + h, c.y - h * 0.15f),
                                 ImVec2(c.x, c.y + h * 0.9f), ImVec2(c.x - h, c.y - h * 0.15f)};

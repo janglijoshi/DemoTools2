@@ -8,9 +8,10 @@
 #include "demoscan.h"
 
 // Kill recorder: scans the demo file for a player's kills, then goes to each one and records it, one MP4 per clip
-// and/or all clips joined. Two recorders, chosen in the Record tab: HLAE (mirv_streams: ffmpeg, motion blur through
-// HLAE's sampler, game sound as WAV) or DTRecord, DemoTools2's own (capture.h: frames from DirectX 11, its own motion
-// blur, game sound recorded with it) - for when HLAE's recording isn't updated for the newest CS2.
+// and/or all clips joined. Two recorders, chosen in the Record tab, that work the same way: HLAE (mirv_streams: ffmpeg,
+// motion blur through HLAE's sampler, game sound as WAV) or DTRecord, DemoTools2's own (capture.h: frames from
+// DirectX 11 at the same fixed step, its own motion blur, CS2's movie sound) - for when HLAE's recording isn't updated
+// for the newest CS2.
 namespace Record {
 
 struct Clip {
@@ -40,8 +41,8 @@ struct Settings {
     std::string outDir;           // "" = <DemoTools2>\recordings\<demo name>
     std::string ffmpeg;           // "" = HLAE's own ffmpeg (found next to HLAE), DemoTools2's folder or PATH
     int recorder = 0;             // Rec_Hlae or Rec_DTRecord (remembered in DemoTools2-record.cfg)
-    bool sound = true;            // DemoTools2's recorder: record the game sound
-    bool samePass = true;         // ... together with the picture, in real time (else in a second, real-time pass)
+    bool sound = true;            // record the game sound (both recorders: CS2's own movie sound, in the same pass)
+    bool samePass = true;         // (no longer used: DTRecord records like HLAE, at a fixed step; kept for old settings)
 };
 
 struct Scan {
@@ -98,4 +99,61 @@ bool StretchSize(int w, int h, int& outW, int& outH);   // the 16:9 size for a 4
 // game thread, once per frame while a demo plays
 void OnFrame();
 void Init();                              // console command
+
+// ------------------------------------------------------------------ standalone recorder (the "Free record" page)
+// Records whatever CS2 shows - a demo, a live or offline game, the menu - from Start until Stop (or one hotkey), at
+// any frame rate, in a chosen format, with or without sound. Not tied to demos or to the kill recorder's settings.
+namespace Free {
+
+// (numbers are saved in DemoTools2-freerec.cfg: new formats go at the end; FormatOrder() is the order shown)
+enum Format { F_H264 = 0, F_H265, F_Nvenc, F_ProRes422, F_ProRes4444, F_Lossless, F_Png, F_Custom, F_AviHuffyuv, F_AviRaw, F_Count };
+int FormatOrder(int i);                   // the i-th format in the list shown
+const char* FormatName(int f);            // "MP4 - H.264"
+const char* FormatHelp(int f);            // where it fits (for the window)
+bool FormatUsesQuality(int f);            // the quality slider applies
+enum Timing { T_RealTime = 0, T_Fixed = 1 };
+
+struct Settings {
+    int recorder = Rec_DTRecord;          // Rec_Hlae or Rec_DTRecord
+    int timing = T_RealTime;              // DTRecord: the game runs normally (and the sound is recorded with the
+                                          // picture), or at a fixed step (host_framerate, exact frames and blur).
+                                          // HLAE always records at a fixed step.
+    int fps = 60;                         // 1 .. 1000
+    bool blur = false;
+    int samples = 8;                      // fixed step: frames blended into one (the game runs at fps * samples)
+    float blurAmount = 0.5f;              // shutter, 0.1 .. 1
+    int format = F_H264;
+    int crf = 18;                         // quality for H.264 / H.265 / NVENC (lower = better, bigger)
+    std::string customOptions = "-c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p";
+    std::string customExt = "mp4";
+    bool sound = true;
+    bool stretch = false;                 // 4:3 / 5:4 game: stretch to 16:9
+    std::string outDir;                   // "" = <DemoTools2>\recordings\free
+    std::string prefix = "rec";           // file names: <prefix>_<date>_<time>
+};
+extern Settings set;                      // guarded by Record::lock
+void Save();                              // DemoTools2-freerec.cfg
+
+struct State {
+    bool running = false;
+    double seconds = 0;                   // recorded so far
+    std::string recorder;                 // "DTRecord" / "HLAE" while running
+    std::string file;                     // what it is writing (final name)
+    std::string state;                    // what happened last ("recording", "stopped: ...")
+    std::string post;                     // finishing the files in the background
+    std::vector<std::string> done;        // saved files, newest last
+};
+State Status();
+void Toggle();                            // any thread: start if idle, stop if recording (the hotkey)
+void Start();
+void Stop();
+bool Running();
+std::string OutDir();
+// Why these settings can't record now ("" = they can); note: what will be different from what was asked
+// (e.g. no sound at a fixed step with DTRecord).
+std::string Check(const Settings& s, std::string* note);
+
+void OnFrame();                           // game thread, every frame anywhere (FrameStageNotify), not only in demos
+void Init();                              // settings, console command dt2_rec
+}  // namespace Free
 }

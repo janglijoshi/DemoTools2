@@ -1,11 +1,48 @@
 # Changelog
 
-## 2.2
+## 2.2 (2026-12-02)
+
+### New
+- **Free record** page: a standalone recorder. Records whatever CS2 shows (a demo, a live or offline match, the
+  menu) from Start until Stop:
+  - one hotkey starts and stops it (set on the page, also in the Cinematics hotkey list as *Record anything / stop*),
+    and `dt2_rec [start|stop]` in the console;
+  - HLAE or DTRecord;
+  - any frame rate from 1 to 1000, motion blur (2-32 samples, amount);
+  - formats: MP4 H.264 / H.265 / NVIDIA NVENC (quality), MOV ProRes 422 HQ / 4444, MKV lossless (FFV1), AVI
+    lossless (Huffyuv) or uncompressed, PNG image sequence, or custom ffmpeg options and extension;
+  - game sound on or off, stretch 4:3 to 16:9, output folder and file name; kept in `DemoTools2-freerec.cfg`.
+
+- **Kill feed while recording a POV** (Record tab, section 6, and the Free record page), for every recorder: only the
+  recorded player's death notices (their kills, their death, optionally their assists), highlighted as their own;
+  the display time of each death notice in seconds (and of theirs), and the colours of CT and T names, their border, the background and their
+  background. **Try it now** shows it on the player the demo watches. Through HLAE's `mirv_deathmsg`; the kill feed
+  is the game's own again when the recording ends. Kept in `DemoTools2-killfeed.cfg`.
+
+### Changed
+- **DTRecord records exactly like HLAE.** The game runs at a fixed step (frame rate x blur samples), every frame is
+  recorded, and the game sound is CS2's own movie sound (`startmovie ... wav`, as HLAE's `startMovieWav`), written
+  frame by frame in the same pass. DemoTools2 sends that file to its own folder; CS2's folders are left alone. The
+  real-time pass, the second sound pass and the Windows loopback sound are gone, and so is the *Sound* choice.
+- **Game sound** in the Record tab applies to both recorders (HLAE: `startMovieWav` on or off).
 
 ### Fixed
+- **Camera (beta): attaching to anything but the muzzle shook the camera and made the models look glitchy.** CS2
+  works out bones and positions only when something asks for them; DemoTools2 read them straight from memory, so it
+  often got the previous frame's pose while the model was drawn with this frame's. It now asks CS2 to bring them up
+  to date first, as CS2's own attachment code does (both functions found at run time).
+- **Camera (beta): "Stay on this gun" did nothing.** CS2 doesn't draw a gun that isn't in the hand, so there was
+  nothing to stay on. Now the camera keeps its place on the player's hand while they hold something else - as if the
+  gun were still there - and goes back on the gun when they take it out again.
+- **POV HUD radar showed every opponent.** The radar shows everyone while CS2 thinks you spectate, unless
+  `cl_radar_show_all_players_when_spectating` is 0. DemoTools2 set it, but CS2 dropped the command (see below).
+  Now POV keeps it at 0 by command and by its value directly, and puts your own value back when POV is off: only
+  the enemies the watched player's team has spotted are on the radar.
+- **Changed knives showed the default knife icon in the HUD's weapon list.** The list remembers each weapon's item
+  from when it first appeared, before DemoTools2 changed the knife. Its icon now follows the weapon's current item
+  (found in client.dll at run time; if a CS2 update moves it, the log says so and nothing is changed).
 - **Console commands run unrestricted**, as HLAE runs its own. In CS2's restricted mode, commands not marked as
-  runnable from code can be dropped without a message, and HLAE's `mirv_` commands may not be. This matters for
-  the **HLAE** recorder, which sets up and starts HLAE's recording with `mirv_streams` commands.
+  runnable from code are dropped without a message - HLAE's `mirv_` commands and settings like the radar one above.
 - The HLAE recorder looks for the clip's video in the take's `screen` folder first (HLAE's screen stream), so other
   stream folders in the take can't be picked by mistake.
 

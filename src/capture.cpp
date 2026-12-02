@@ -7,8 +7,6 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
-#include <mmdeviceapi.h>
-#include <audioclient.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -39,7 +37,7 @@ struct Writer {
 
     bool Start(const Params& p, int w, int h, std::string* why) {
         file = p.file;
-        log = p.file + ".ffmpeg.log";
+        log = p.log.empty() ? p.file + ".ffmpeg.log" : p.log;
         if (p.realtime) ahead = 30;   // short encoder hiccups don't hold the game up
         std::string vf;
         if (p.stretch && w > 0 && h > 0 && (double)w / h <= 1.40) {
@@ -54,7 +52,8 @@ struct Writer {
         char enc[160];
         // real time: the encoder must keep up with the game, or the game waits for it
         std::snprintf(enc, sizeof enc, " -c:v libx264 -preset %s -crf %d -pix_fmt yuv420p -movflags +faststart ", p.realtime ? "veryfast" : "medium", p.crf);
-        std::string cmd = "\"" + p.ffmpeg + "\"" + args + vf + enc + "\"" + p.file + "\"";
+        const std::string encode = p.encode.empty() ? std::string(enc) : " " + p.encode + " ";   // the standalone recorder's formats
+        std::string cmd = "\"" + p.ffmpeg + "\"" + args + vf + encode + "\"" + p.file + "\"";
 
         SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
         HANDLE rd = nullptr, wr = nullptr;
@@ -725,208 +724,3 @@ std::string Error() {
 }
 
 }  // namespace Capture
-
-// ==================================================================== sound
-namespace Sound {
-
-// Windows 10 2004+ per-process loopback (audioclientactivationparams.h, not in every SDK)
-enum { kActivationProcessLoopback = 1, kIncludeProcessTree = 0 };
-struct LoopbackParams { DWORD targetPid; DWORD mode; };
-struct ActivationParams { DWORD type; LoopbackParams loopback; };
-static const GUID kIID_IAgileObject = {0x94ea2b94, 0xe9cc, 0x49e0, {0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90}};
-
-class Activated final : public IActivateAudioInterfaceCompletionHandler {
-public:
-    HANDLE done = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-    std::atomic<ULONG> refs{1};
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
-        if (id == __uuidof(IUnknown) || id == __uuidof(IActivateAudioInterfaceCompletionHandler) || id == kIID_IAgileObject) {
-            *out = this;
-            AddRef();
-            return S_OK;
-        }
-        *out = nullptr;
-        return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
-    ULONG STDMETHODCALLTYPE Release() override {
-        const ULONG n = --refs;
-        if (!n) { CloseHandle(done); delete this; }
-        return n;
-    }
-    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation*) override {
-        SetEvent(done);
-        return S_OK;
-    }
-};
-
-struct Chunk { uint64_t t; std::vector<int16_t> s; };   // t: 100 ns (QPC time) of the first sample
-static std::mutex g_lock;
-static std::thread g_thread;
-static std::atomic<bool> g_stop{false}, g_running{false};
-static std::vector<Chunk> g_chunks;
-static uint64_t g_markStart = 0, g_markEnd = 0;
-static std::string g_err;
-
-static uint64_t Now100ns() { return Capture::Now(); }   // the same clock as the frames (QPC, 100 ns)
-
-bool Available(std::string* why) {
-    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
-    auto fn = (RtlGetVersionFn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetVersion");
-    OSVERSIONINFOW v{sizeof v};
-    if (fn && fn(&v) == 0 && (v.dwMajorVersion > 10 || (v.dwMajorVersion == 10 && v.dwBuildNumber >= 19041))) return true;
-    if (why) *why = "recording CS2's sound by itself needs Windows 10 version 2004 or newer";
-    return false;
-}
-
-static void Run(HANDLE started, HRESULT* result) {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    IAudioClient* client = nullptr;
-    IAudioCaptureClient* cap = nullptr;
-    HANDLE ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-    HRESULT hr = E_FAIL;
-    do {
-        using ActivateFn = HRESULT(WINAPI*)(LPCWSTR, REFIID, PROPVARIANT*, IActivateAudioInterfaceCompletionHandler*, IActivateAudioInterfaceAsyncOperation**);
-        HMODULE mm = LoadLibraryA("mmdevapi.dll");
-        auto activate = mm ? (ActivateFn)GetProcAddress(mm, "ActivateAudioInterfaceAsync") : nullptr;
-        if (!activate) break;
-        ActivationParams ap{kActivationProcessLoopback, {GetCurrentProcessId(), kIncludeProcessTree}};
-        PROPVARIANT pv{};
-        pv.vt = VT_BLOB;
-        pv.blob.cbSize = sizeof ap;
-        pv.blob.pBlobData = (BYTE*)&ap;
-        auto* h = new Activated();
-        IActivateAudioInterfaceAsyncOperation* op = nullptr;
-        hr = activate(L"VAD\\Process_Loopback", __uuidof(IAudioClient), &pv, h, &op);
-        if (SUCCEEDED(hr) && WaitForSingleObject(h->done, 3000) == WAIT_OBJECT_0) {
-            HRESULT ar = E_FAIL;
-            IUnknown* unk = nullptr;
-            hr = op->GetActivateResult(&ar, &unk);
-            if (SUCCEEDED(hr)) hr = ar;
-            if (SUCCEEDED(hr) && unk) hr = unk->QueryInterface(__uuidof(IAudioClient), (void**)&client);
-            if (unk) unk->Release();
-        } else if (SUCCEEDED(hr)) hr = E_ABORT;
-        if (op) op->Release();
-        h->Release();
-        if (FAILED(hr) || !client) break;
-        WAVEFORMATEX wf{};
-        wf.wFormatTag = WAVE_FORMAT_PCM;
-        wf.nChannels = 2;
-        wf.nSamplesPerSec = 48000;
-        wf.wBitsPerSample = 16;
-        wf.nBlockAlign = 4;
-        wf.nAvgBytesPerSec = 48000 * 4;
-        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-                                2000000, 0, &wf, nullptr);
-        if (FAILED(hr)) break;
-        if (FAILED(hr = client->SetEventHandle(ev))) break;
-        if (FAILED(hr = client->GetService(__uuidof(IAudioCaptureClient), (void**)&cap))) break;
-        if (FAILED(hr = client->Start())) break;
-    } while (false);
-    *result = hr;
-    SetEvent(started);
-    if (SUCCEEDED(hr) && cap) {
-        while (!g_stop) {
-            WaitForSingleObject(ev, 50);
-            UINT32 n = 0;
-            while (SUCCEEDED(cap->GetNextPacketSize(&n)) && n) {
-                BYTE* data = nullptr;
-                UINT32 frames = 0;
-                DWORD flags = 0;
-                UINT64 qpc = 0;
-                if (FAILED(cap->GetBuffer(&data, &frames, &flags, nullptr, &qpc))) break;
-                Chunk c;
-                c.t = qpc ? qpc : Now100ns();
-                c.s.assign((size_t)frames * 2, 0);
-                if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data) std::memcpy(c.s.data(), data, (size_t)frames * 4);
-                cap->ReleaseBuffer(frames);
-                std::lock_guard<std::mutex> g(g_lock);
-                if (g_chunks.size() < 400000) g_chunks.push_back(std::move(c));   // ~ 1 hour of 10 ms packets
-            }
-        }
-        client->Stop();
-    }
-    if (cap) cap->Release();
-    if (client) client->Release();
-    CloseHandle(ev);
-    CoUninitialize();
-    g_running = false;
-}
-
-bool Begin(std::string* why) {
-    if (!Available(why)) return false;
-    Cancel();
-    {
-        std::lock_guard<std::mutex> g(g_lock);
-        g_chunks.clear();
-        g_markStart = g_markEnd = 0;
-    }
-    g_stop = false;
-    g_running = true;
-    HANDLE started = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-    auto* res = new HRESULT(E_PENDING);
-    g_thread = std::thread([started, res] { Run(started, res); });
-    WaitForSingleObject(started, 5000);
-    const HRESULT hr = *res;
-    CloseHandle(started);
-    if (FAILED(hr)) {
-        g_stop = true;
-        if (g_thread.joinable()) g_thread.join();
-        delete res;
-        char b[96];
-        std::snprintf(b, sizeof b, "couldn't record CS2's sound (0x%08lx)", (unsigned long)hr);
-        if (why) *why = b;
-        Log("sound: %s", b);
-        return false;
-    }
-    delete res;
-    Log("sound: recording CS2's sound");
-    return true;
-}
-void MarkStart() { std::lock_guard<std::mutex> g(g_lock); g_markStart = Now100ns(); }
-void MarkStartAt(uint64_t t) { std::lock_guard<std::mutex> g(g_lock); g_markStart = t; }
-void MarkEnd() { std::lock_guard<std::mutex> g(g_lock); g_markEnd = Now100ns(); }
-
-void Cancel() {
-    g_stop = true;
-    if (g_thread.joinable()) g_thread.join();
-}
-
-bool End(const std::string& wav) {
-    Sleep(150);   // the last packets of the clip
-    Cancel();
-    std::vector<Chunk> chunks;
-    uint64_t a, b;
-    {
-        std::lock_guard<std::mutex> g(g_lock);
-        chunks.swap(g_chunks);
-        a = g_markStart;
-        b = g_markEnd;
-    }
-    if (!a || b <= a) return false;
-    // place every packet on the clip's time line by its timestamp; gaps (nothing playing) stay silent
-    const size_t total = (size_t)((b - a) * 48000 / 10000000);
-    std::vector<int16_t> out(total * 2, 0);
-    for (const Chunk& c : chunks) {
-        const long long off = (long long)std::llround(((long double)c.t - (long double)a) * 48000.0L / 10000000.0L);
-        const long long frames = (long long)c.s.size() / 2;
-        for (long long i = std::max(0LL, -off); i < frames && off + i < (long long)total; ++i) {
-            out[(size_t)(off + i) * 2] = c.s[(size_t)i * 2];
-            out[(size_t)(off + i) * 2 + 1] = c.s[(size_t)i * 2 + 1];
-        }
-    }
-    FILE* f = std::fopen(wav.c_str(), "wb");
-    if (!f) return false;
-    const uint32_t data = (uint32_t)(out.size() * 2), riff = 36 + data, fmtLen = 16, rate = 48000, bps = 48000 * 4;
-    const uint16_t pcm = 1, ch = 2, align = 4, bits = 16;
-    std::fwrite("RIFF", 1, 4, f); std::fwrite(&riff, 4, 1, f); std::fwrite("WAVEfmt ", 1, 8, f);
-    std::fwrite(&fmtLen, 4, 1, f); std::fwrite(&pcm, 2, 1, f); std::fwrite(&ch, 2, 1, f); std::fwrite(&rate, 4, 1, f);
-    std::fwrite(&bps, 4, 1, f); std::fwrite(&align, 2, 1, f); std::fwrite(&bits, 2, 1, f);
-    std::fwrite("data", 1, 4, f); std::fwrite(&data, 4, 1, f);
-    std::fwrite(out.data(), 2, out.size(), f);
-    std::fclose(f);
-    Log("sound: %s (%.2f s)", wav.c_str(), total / 48000.0);
-    return true;
-}
-
-}  // namespace Sound

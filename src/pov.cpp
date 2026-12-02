@@ -353,14 +353,30 @@ static void Apply(int mode) {
 // stages (swapped there: camera frozen, no hands), while the HUD reads its numbers after the last stage of a frame
 // and before the first stage of the next (the "render window", found at run time). So modes 1 and 2 swap only
 // there: from right after the last stage until the next frame's first stage.
-// The radar: while it thinks we spectate, CS2 shows every player on it (cl_radar_show_all_players_when_spectating,
-// default 1). A player's own POV only shows enemies their team has spotted, so it's 0 while POV is on, 1 after.
+// The radar. Every frame CS2 decides "show every player" = (watching GOTV / a demo, or the local player spectates)
+// AND cl_radar_show_all_players_when_spectating (default 1); otherwise it only shows enemies the team has spotted.
+// The radar is worked out while the demo's real (GOTV) state is in place, so POV must turn that cvar off.
+// Two ways, so it doesn't hang on one: the console command (it was dropped before 2.2, when DemoTools2's commands
+// ran restricted - the cvar isn't marked as runnable from code), and the cvar's value byte itself, kept at 0 every
+// frame while POV is on. Switched off: the player's own value comes back.
+static const char* kRadarCvar = "cl_radar_show_all_players_when_spectating";
+static uint8_t* g_radarValue = nullptr;   // its value byte (found at start-up: the search reads all of client.dll's code)
 static void Radar(bool pov) {
-    static int set = -1;
-    if (set == (pov ? 1 : 0)) return;
-    if (set == -1 && !pov) return;   // never changed: leave the player's own setting alone
-    set = pov ? 1 : 0;
-    Game::ExecuteCommand(pov ? "cl_radar_show_all_players_when_spectating 0" : "cl_radar_show_all_players_when_spectating 1");
+    static const char* kName = kRadarCvar;
+    uint8_t* value = g_radarValue;
+    static int saved = -1;   // the player's own value while POV has changed it
+    if (pov) {
+        if (saved < 0) {
+            saved = value ? *value : 1;
+            Game::ExecuteCommand("cl_radar_show_all_players_when_spectating 0");
+            Log("POV: radar shows only the enemies the team has spotted (%s 0%s)", kName, value ? "" : ", by command only");
+        }
+        if (value && *value != 0) *value = 0;
+    } else if (saved >= 0) {
+        if (value) *value = (uint8_t)saved;
+        Game::ExecuteCommand(saved ? "cl_radar_show_all_players_when_spectating 1" : "cl_radar_show_all_players_when_spectating 0");
+        saved = -1;
+    }
 }
 
 void OnFrameStage(int stage) {
@@ -484,6 +500,7 @@ void SetMode(int m, bool tidy) {
 }
 
 void Init() {
+    g_radarValue = Game::ClientConVarBool(kRadarCvar);
     Console::Add("dt2_pov", "DemoTools2's own POV HUD (test): dt2_pov 1|2|3|0", &Cmd);
 }
 

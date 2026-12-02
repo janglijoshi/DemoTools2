@@ -315,3 +315,25 @@ void LogClosing() {
     Stamp(ts, sizeof(ts));
     Raw("%sCS2 is closing normally (no crash)\n", ts);
 }
+
+// Memory for a jump, within 2 GB of `target` (a call rel32 there has to reach it). 64 bytes, executable.
+uint8_t* AllocNear(uint8_t* target) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity;
+    const uintptr_t lo = (uintptr_t)target > 0x70000000 ? (uintptr_t)target - 0x70000000 : gran;
+    const uintptr_t hi = (uintptr_t)target + 0x70000000;
+    for (uintptr_t a = ((uintptr_t)target & ~(gran - 1)) - gran; a > lo; a -= gran) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void*)a, &mbi, sizeof mbi)) continue;
+        if (mbi.State != MEM_FREE) { a = ((uintptr_t)mbi.AllocationBase & ~(gran - 1)); if (!a) break; continue; }
+        if (void* p = VirtualAlloc((void*)a, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) return (uint8_t*)p;
+    }
+    for (uintptr_t a = ((uintptr_t)target & ~(gran - 1)) + gran; a < hi; a += gran) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((void*)a, &mbi, sizeof mbi)) continue;
+        if (mbi.State != MEM_FREE) { a = ((uintptr_t)mbi.BaseAddress + mbi.RegionSize - 1) & ~(gran - 1); continue; }
+        if (void* p = VirtualAlloc((void*)a, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE)) return (uint8_t*)p;
+    }
+    return nullptr;
+}

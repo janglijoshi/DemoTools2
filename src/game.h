@@ -159,9 +159,14 @@ void* SceneNode(void* entity);               // CGameSceneNode*, or nullptr
 float CurTime();                             // game time (demo time), 0 if unknown
 float FrameTime();
 void* CvarSystem();                          // ICvar ("VEngineCvar007")
+// The value byte of a bool console variable registered by client.dll, found at run time (nullptr: not found / not
+// a bool). Read and written on the game thread.
+uint8_t* ClientConVarBool(const char* name);
 // Model attachments ("muzzle_flash", "shell_eject", ...) and bones, in world space. quat = x, y, z, w.
 bool Attachment(void* entity, const char* name, float pos[3], float quat[4]);
 bool Bone(void* entity, int index, float pos[3], float quat[4]);
+// Brings the entity's bones and position up to date now (CS2 computes them lazily). Game thread.
+void Freshen(void* entity);
 // The view hook: CS2's CViewRender::SetUpView asks cl_demoviewoverride and then calls CalcDemoViewOverride while
 // a demo plays. DemoTools2 rewrites those two calls: value() decides whether to take that branch, apply(viewSetup)
 // replaces CalcDemoViewOverride. Works next to HLAE (whose own view code runs just before, at the IsPlayingDemo call).

@@ -5,16 +5,19 @@
 //     sampler "dt2blur" (motion blur: the game runs at fps * samples frames a second and HLAE blends them into fps),
 //     game audio as WAV; one take per clip. Takes stay in their folders. If it records nothing (an HLAE build not
 //     updated for this CS2), the recording stops and says to use DTRecord.
-//   DTRecord (capture.h): the same frames read from DirectX 11 and blended here, then a second pass of the clip in
-//     real time that records only the sound - or, by default, picture and sound together in one real-time pass.
+//   DTRecord (capture.h): exactly like HLAE - the game at the same fixed step, the frames read from DirectX 11 and
+//     blended here, and CS2's own movie sound written in the same pass (moviewav.h).
 //     Doesn't use HLAE's recording at all.
 //   Afterwards (background thread) each clip's video and audio are joined into <out>\<clip>.mp4, and all clips into
 //   one file.
 #include "record.h"
+#include "calc.h"
 #include "campath.h"
 #include "capture.h"
 #include "console.h"
 #include "game.h"
+#include "killfeed.h"
+#include "moviewav.h"
 #include "pov.h"
 #include "util.h"
 #include <algorithm>
@@ -22,6 +25,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <climits>
 #include <deque>
@@ -30,6 +34,7 @@
 #include <thread>
 
 namespace Record {
+namespace Free { bool Running(); }
 
 std::mutex lock;
 Settings set;
@@ -729,7 +734,8 @@ static void Worker() {
             // picture and sound into one MP4 (the picture isn't encoded again)
             bool joined = false, ok = false;
             std::string note;
-            if (!wav.empty() && !FileExists(wav)) note = " (no game sound: its file is missing)";
+            if (!wav.empty()) WaitFinished(wav, 60);   // CS2 finishes the movie sound's header after endmovie
+            if (!wav.empty() && !FileExists(wav)) note = " (no game sound: CS2 didn't write it)";
             else if (!wav.empty() && ff.empty()) note = " (no game sound: ffmpeg not found to join it)";
             else if (!wav.empty()) {
                 const std::string err = j.out + ".join.log";
@@ -797,7 +803,7 @@ static void Queue(Job j) {
 }
 
 // ------------------------------------------------------------------ recording (game thread)
-enum class St { Idle, Setup, Seek, WaitSeek, Preroll, Rec, HlaeVerify, AudSeek, AudWait, AudPre, AudRec, Finish };
+enum class St { Idle, Setup, Seek, WaitSeek, Preroll, Rec, HlaeVerify, Finish };
 static St g_st = St::Idle;
 static std::vector<Clip> g_queue;
 static size_t g_cur = 0;
@@ -815,9 +821,7 @@ static bool g_freeze = false;       // StartFreeze: demo paused, campath on its 
 static ULONGLONG g_recAt = 0;       // when the current take started (GetTickCount64)
 static int g_hlaeCheck = 0;         // HLAE take checks passed: 1 its folder exists, 2 it has data
 static std::string g_video, g_wav;  // DemoTools2's recorder: the current clip's files
-static bool g_rt = false;           // this clip: picture and sound together, in real time
-static bool g_rtSound = false;      // ... and the sound capture is running
-static bool g_rtMarked = false;     // ... its start is set to the first frame
+static bool g_movieSound = false;   // ... CS2's movie sound is being written to g_wav (like HLAE's startMovieWav)
 
 static void Cmd(const std::string& c) { Game::ExecuteCommand(c.c_str()); }
 static void State(const std::string& s) {
@@ -829,6 +833,7 @@ static void State(const std::string& s) {
 }
 
 void Start(const std::vector<Clip>& clips) {
+    if (Free::Running()) { Log("record: the Free record page is recording - stop it first"); return; }
     std::vector<Clip> on;
     for (const Clip& c : clips) if (c.on) on.push_back(c);
     std::lock_guard<std::mutex> g(lock);
@@ -844,6 +849,7 @@ void Start(const std::vector<Clip>& clips) {
     g_st = St::Setup;
 }
 void StartCinematic(int startTick, int endTick, const std::string& name) {
+    if (Free::Running()) { Log("record: the Free record page is recording - stop it first"); return; }
     if (startTick < 0 || endTick <= startTick) return;
     std::lock_guard<std::mutex> g(lock);
     if (g_progress.running) return;
@@ -867,6 +873,7 @@ void StartCinematic(int startTick, int endTick, const std::string& name) {
     g_st = St::Setup;
 }
 void StartFreeze(const std::string& name) {
+    if (Free::Running()) { Log("record: the Free record page is recording - stop it first"); return; }
     std::lock_guard<std::mutex> g(lock);
     if (g_progress.running) return;
     Clip c;
@@ -890,6 +897,7 @@ void StartFreeze(const std::string& name) {
     g_st = St::Setup;
 }
 void StartManual(const std::string& name) {
+    if (Free::Running()) { Log("record: the Free record page is recording - stop it first"); return; }
     std::lock_guard<std::mutex> g(lock);
     if (g_progress.running) return;
     Clip c;
@@ -975,17 +983,20 @@ static void SetupHlae() {
         Cmd("mirv_streams record screen settings dt2mp4");
     Cmd("mirv_streams record name \"" + g_out + "\"");
     Cmd("mirv_streams record screen enabled 1");
-    Cmd("mirv_streams record startMovieWav 1");
+    Cmd(g_run.sound ? "mirv_streams record startMovieWav 1" : "mirv_streams record startMovieWav 0");
 }
 
 static void SetupView() {
     g_prevPov = Pov::Mode();
     if (g_run.view == 2) {
-        // campath: nothing to change (it hides the HUD / gun itself, as set in the Cinematics tab)
+        // campath: nothing to change (it hides the HUD / gun itself, as set in the Cinematics tab); a POV that is
+        // on gets its player's kill feed
+        if (Pov::Mode() != 0) KillFeed::Begin(Pov::WatchedXuid());
     } else if (g_run.view == 0) {
         Pov::LockTo(g_run.xuid);
         Pov::SetMode(1);
         Cmd("cl_drawhud 1");
+        KillFeed::Begin(g_run.xuid);   // only their death notices, styled as set (Kill feed section)
     } else {
         Pov::LockTo(0);
         Pov::SetMode(0);
@@ -996,9 +1007,9 @@ static void SetupView() {
 
 static void Restore() {
     Cmd("host_framerate 0");
+    KillFeed::End();
     if (Capture::Active()) Capture::End();
-    Sound::Cancel();
-    g_rtSound = false;
+    if (g_movieSound) { MovieWav::End(); g_movieSound = false; }
     if (g_freeze) { Campath::StopFrozen(); g_freeze = false; }
     if (!g_dt2) Cmd("mirv_streams record screen enabled 0");
     if (g_run.view == 2) return;   // the camera / HUD were the campath's
@@ -1135,18 +1146,11 @@ void OnFrame() {
                 if (g_st == St::Rec) Cmd("mirv_streams record end");
                 Queue({0, g_queue[g_cur].label, {}, "", g_takeSince});
                 g_made.push_back(dst);
-            } else if (g_dt2 && g_st == St::Rec && g_rt) {   // one pass: keep what was recorded, with its sound
-                if (g_rtSound) Sound::MarkEnd();
+            } else if (g_dt2 && g_st == St::Rec) {   // keep what was recorded, with its sound
                 Capture::End();
-                const bool snd = g_rtSound && g_rtMarked && Sound::End(g_wav);
-                if (g_rtSound && !snd) Sound::Cancel();
-                g_rtSound = false;
+                const bool snd = g_movieSound;
+                if (g_movieSound) { MovieWav::End(); g_movieSound = false; }
                 Queue({2, g_queue[g_cur].label, snd ? std::vector<std::string>{g_video, g_wav} : std::vector<std::string>{g_video}, dst});
-                g_made.push_back(dst);
-            } else if (g_dt2 && (g_st == St::Rec || g_st == St::AudSeek || g_st == St::AudWait || g_st == St::AudPre || g_st == St::AudRec)) {
-                if (g_st == St::Rec) Capture::End();
-                Sound::Cancel();
-                Queue({2, g_queue[g_cur].label, {g_video}, dst});
                 g_made.push_back(dst);
             }
         }
@@ -1198,23 +1202,11 @@ void OnFrame() {
         break;
     case St::Preroll:
         if (g_run.view != 2) Pov::SpecXuid(g_run.xuid);
-        // same pass: the sound capture starts during the run-up (it takes a moment); the clip's start is set later
-        g_rt = g_dt2 && g_run.sound && g_run.samePass && Sound::Available(nullptr);
-        if (g_rt && !g_rtSound) {
-            Cmd("host_framerate 0");
-            Cmd("demo_timescale 1");
-            Cmd("snd_mute_losefocus 0");   // the DemoTools2 window may have the focus: keep CS2's sound on
-            std::string why;
-            g_rtSound = Sound::Begin(&why);
-            g_rtMarked = false;
-            if (!g_rtSound) State("clip " + std::to_string(g_cur + 1) + ": no game sound (" + why + ")");
-        }
         if (tick < c.start) { State("clip " + std::to_string(g_cur + 1) + ": getting ready"); break; }
-        if (g_rt) Cmd("host_framerate 0");
-        else {
-            std::snprintf(b, sizeof b, "host_framerate %d", g_run.blur ? g_run.fps * std::max(1, g_run.samples) : g_run.fps);
-            Cmd(b);
-        }
+        // both recorders the same way: the game at a fixed step (frame rate x blur samples)
+        std::snprintf(b, sizeof b, "host_framerate %d", g_run.blur ? g_run.fps * std::max(1, g_run.samples) : g_run.fps);
+        Cmd(b);
+        Cmd("snd_mute_losefocus 0");   // the DemoTools2 window may have the focus: keep CS2's sound on
         g_recAt = now;
         g_hlaeCheck = 0;
         if (g_dt2) {
@@ -1228,9 +1220,15 @@ void OnFrame() {
             cp.exposure = std::clamp(g_run.blurAmount, 0.05f, 1.f);
             cp.crf = g_run.crf;
             cp.stretch = g_run.stretch;
-            cp.realtime = g_rt;
+            cp.realtime = false;
             std::string why;
             if (!Capture::Begin(cp, &why)) { Finish(("can't record: " + why).c_str()); return; }
+            // the game sound: CS2's own movie sound, frame by frame at the same fixed step (what HLAE records too)
+            g_movieSound = false;
+            if (g_run.sound) {
+                g_movieSound = MovieWav::Begin(g_wav, &why);
+                if (!g_movieSound) Log("record: clip %s without game sound (%s)", c.label.c_str(), why.c_str());
+            }
         } else {
             Cmd("mirv_streams record take \"" + c.label + "_\"");
             g_takeSince = FileTimeNow();
@@ -1238,7 +1236,7 @@ void OnFrame() {
             Cmd("mirv_streams record start");
         }
         if (g_freeze)   // each recorded frame (or sample) moves the path on by its share of a second
-            Campath::StartFrozen(g_rt ? 0.0 : 1.0 / (g_run.blur ? g_run.fps * std::max(1, g_run.samples) : std::max(1, g_run.fps)));
+            Campath::StartFrozen(1.0 / (g_run.blur ? g_run.fps * std::max(1, g_run.samples) : std::max(1, g_run.fps)));
         g_st = St::Rec;
         State(g_freeze ? std::string("recording the path with the demo paused") : g_manual ? std::string("recording - Stop ends it") : g_run.view == 2 ? std::string("recording the path") : "clip " + std::to_string(g_cur + 1) + ": recording (round " + std::to_string(c.round) + ", " + c.summary + ")");
         break;
@@ -1252,24 +1250,13 @@ void OnFrame() {
                 Finish("stopped: no picture came from DirectX 11 (is CS2 in Vulkan mode?)");
                 return;
             }
-            if (g_rt && g_rtSound && !g_rtMarked)
-                if (const uint64_t t0 = Capture::StartTime()) { Sound::MarkStartAt(t0); g_rtMarked = true; }   // the video's 0
             if (tick < c.end && !g_endNow) break;
-            if (g_rt) {   // one pass: picture and sound end together, then they are joined in the background
-                if (g_rtSound) Sound::MarkEnd();
-                Capture::End();
-                const bool snd = g_rtSound && g_rtMarked && Sound::End(g_wav);
-                if (g_rtSound && !snd) Sound::Cancel();
-                g_rtSound = false;
-                Queue({2, c.label, snd ? std::vector<std::string>{g_video, g_wav} : std::vector<std::string>{g_video}, g_out + "\\" + c.label + ".mp4"});
-                g_made.push_back(g_out + "\\" + c.label + ".mp4");
-                NextClip();
-                break;
-            }
+            // picture and sound end together, then they are joined in the background
             Capture::End();
+            const bool snd = g_movieSound;
+            if (g_movieSound) { MovieWav::End(); g_movieSound = false; }
             Cmd("host_framerate 0");
-            if (g_run.sound && Sound::Available(nullptr)) { g_tries = 0; g_st = St::AudSeek; break; }
-            Queue({2, c.label, {g_video}, g_out + "\\" + c.label + ".mp4"});
+            Queue({2, c.label, snd ? std::vector<std::string>{g_video, g_wav} : std::vector<std::string>{g_video}, g_out + "\\" + c.label + ".mp4"});
             g_made.push_back(g_out + "\\" + c.label + ".mp4");
             NextClip();
             break;
@@ -1315,56 +1302,6 @@ void OnFrame() {
         if (HlaeFailed(c, take.empty() ? "no take folder" : "nothing written in the take folder 30 s after the clip")) return;
         break;
     }
-    // ---- DemoTools2's recorder, second pass: the same clip in real time, for the sound only
-    case St::AudSeek:
-        std::snprintf(b, sizeof b, "demo_gototick %d", target);
-        Cmd(b);
-        Cmd("demo_resume");
-        Cmd("host_framerate 0");
-        Cmd("demo_timescale 1");
-        Cmd("snd_mute_losefocus 0");   // the DemoTools2 window may have the focus: keep CS2's sound on
-        {
-            std::string why;
-            if (!Sound::Begin(&why)) {
-                State("clip " + std::to_string(g_cur + 1) + ": no game sound (" + why + ")");
-                Queue({2, c.label, {g_video}, g_out + "\\" + c.label + ".mp4"});
-                g_made.push_back(g_out + "\\" + c.label + ".mp4");
-                NextClip();
-                break;
-            }
-        }
-        g_at = now;
-        g_st = St::AudWait;
-        State(g_run.view == 2 ? std::string("recording the sound (plays the same part again in real time)") : "clip " + std::to_string(g_cur + 1) + ": recording the sound (plays in real time)");
-        break;
-    case St::AudWait:
-        if (now - g_at < 700) break;
-        if (tick >= target - 64 && tick < c.start) { g_st = St::AudPre; break; }
-        if (now - g_at > 8000) {
-            if (++g_tries <= 2) { Sound::Cancel(); g_st = St::AudSeek; break; }
-            Sound::Cancel();
-            Queue({2, c.label, {g_video}, g_out + "\\" + c.label + ".mp4"});
-            g_made.push_back(g_out + "\\" + c.label + ".mp4");
-            NextClip();
-        }
-        break;
-    case St::AudPre:
-        if (g_run.view != 2) Pov::SpecXuid(g_run.xuid);
-        if (tick < c.start) break;
-        Sound::MarkStart();
-        g_st = St::AudRec;
-        break;
-    case St::AudRec:
-        if (g_run.view != 2) Pov::SpecXuid(g_run.xuid);
-        if (tick < c.end) break;
-        Sound::MarkEnd();
-        {
-            const bool snd = Sound::End(g_wav);
-            Queue({2, c.label, snd ? std::vector<std::string>{g_video, g_wav} : std::vector<std::string>{g_video}, g_out + "\\" + c.label + ".mp4"});
-        }
-        g_made.push_back(g_out + "\\" + c.label + ".mp4");
-        NextClip();
-        break;
     case St::Finish:
         Finish("done");
         break;
@@ -1372,6 +1309,476 @@ void OnFrame() {
         break;
     }
 }
+
+// ================================================================== standalone recorder ("Free record" page)
+// Records whatever CS2 shows, anywhere (a demo, a live or offline game, the menu), from Start until Stop. Both
+// recorders work like HLAE's recording: the game runs at a fixed step (host_framerate = frame rate x blur samples),
+// every frame is recorded, the motion blur blends the samples of each frame, and the game sound is CS2's own movie
+// sound, written frame by frame at the same step (HLAE: startMovieWav; DTRecord: moviewav.h).
+namespace Free {
+
+Settings set;
+static std::mutex g_stLock;
+static State g_state;
+static std::atomic<int> g_req{0};          // 1 start, 2 stop, 3 toggle (from any thread; the game thread acts on it)
+static std::atomic<bool> g_running{false};
+
+struct Fmt { const char* name; const char* ext; const char* help; bool quality; bool seq; const char* audio; };
+static const Fmt kFmt[F_Count] = {
+    {"MP4 - H.264", "mp4", "Plays everywhere, small files. The usual choice.", true, false, "-c:a aac -b:a 192k -movflags +faststart"},
+    {"MP4 - H.265 (HEVC)", "mp4", "Smaller than H.264 at the same quality; slower to encode, not every editor reads it.", true, false,
+     "-c:a aac -b:a 192k -movflags +faststart"},
+    {"MP4 - H.264 (NVIDIA NVENC)", "mp4", "H.264 on an NVIDIA graphics card: fast. Needs an NVIDIA GPU and an ffmpeg built with NVENC.", true, false,
+     "-c:a aac -b:a 192k -movflags +faststart"},
+    {"MOV - ProRes 422 HQ", "mov", "For editing (Premiere, Resolve, After Effects, Vegas): fast to cut, big files.", false, false, "-c:a pcm_s16le"},
+    {"MOV - ProRes 4444", "mov", "ProRes with more colour detail, for colour grading. Very big files.", false, false, "-c:a pcm_s16le"},
+    {"MKV - lossless (FFV1)", "mkv", "Exactly what CS2 showed, nothing lost. Huge files; Resolve and ffmpeg read it, Premiere doesn't.", false, false,
+     "-c:a flac"},
+    {"PNG image sequence", "png", "One PNG per frame in a folder (and the sound as a WAV next to it). For compositing; huge.", false, true, ""},
+    {"Custom (ffmpeg options)", "", "Your own ffmpeg output options and file extension.", false, false, "-c:a aac -b:a 192k"},
+    {"AVI - lossless (Huffyuv)", "avi", "Exactly what CS2 showed, in AVI (Vegas and older editors like it). Huge files.", false, false, "-c:a pcm_s16le"},
+    {"AVI - uncompressed", "avi", "Raw frames in AVI: opens in nearly every editor, but enormous (about 6 GB a minute at 1080p60).", false, false,
+     "-c:a pcm_s16le"},
+};
+int FormatOrder(int i) {
+    static const int kOrder[F_Count] = {F_H264, F_H265, F_Nvenc, F_ProRes422, F_ProRes4444, F_Lossless, F_AviHuffyuv, F_AviRaw, F_Png, F_Custom};
+    return i >= 0 && i < F_Count ? kOrder[i] : F_H264;
+}
+const char* FormatName(int f) { return f >= 0 && f < F_Count ? kFmt[f].name : "?"; }
+const char* FormatHelp(int f) { return f >= 0 && f < F_Count ? kFmt[f].help : ""; }
+bool FormatUsesQuality(int f) { return f >= 0 && f < F_Count && kFmt[f].quality; }
+
+static std::string Ext(const Settings& s) {
+    if (s.format != F_Custom) return kFmt[std::clamp(s.format, 0, F_Count - 1)].ext;
+    std::string e;
+    for (char c : s.customExt) if (std::isalnum((unsigned char)c)) e += c;
+    return e.empty() ? "mp4" : e;
+}
+// ffmpeg's video output options for the format (no file, no -vf)
+static std::string Options(const Settings& s) {
+    char b[300];
+    const int crf = std::clamp(s.crf, 0, 51);
+    switch (s.format) {
+    case F_H264: std::snprintf(b, sizeof b, "-c:v libx264 -preset medium -crf %d -pix_fmt yuv420p", crf); return b;
+    case F_H265: std::snprintf(b, sizeof b, "-c:v libx265 -preset medium -crf %d -pix_fmt yuv420p -tag:v hvc1", crf); return b;
+    case F_Nvenc: std::snprintf(b, sizeof b, "-c:v h264_nvenc -preset p5 -rc vbr -cq %d -b:v 0 -pix_fmt yuv420p", crf); return b;
+    case F_ProRes422: return "-c:v prores_ks -profile:v 3 -vendor apl0 -pix_fmt yuv422p10le";
+    case F_ProRes4444: return "-c:v prores_ks -profile:v 4 -vendor apl0 -pix_fmt yuv444p10le";
+    case F_Lossless: return "-c:v ffv1 -level 3 -g 1 -slices 16 -slicecrc 1 -pix_fmt bgr0";
+    case F_Png: return "-c:v png -pix_fmt rgb24";
+    case F_AviHuffyuv: return "-c:v huffyuv -pix_fmt rgb24";
+    case F_AviRaw: return "-c:v rawvideo -pix_fmt bgr24";
+    default: {
+        std::string o;
+        for (char c : s.customOptions) o += (c == '"' || c == ';' || c == '\n' || c == '\r') ? ' ' : c;   // one console line
+        return o;
+    }
+    }
+}
+static bool IsMp4Like(const std::string& ext) { return ext == "mp4" || ext == "mov" || ext == "m4v"; }
+
+std::string OutDir() {
+    std::lock_guard<std::mutex> g(lock);
+    return set.outDir.empty() ? DllFolder() + "recordings\\free" : set.outDir;
+}
+
+// ------------------------------------------------------------------ settings (DemoTools2-freerec.cfg)
+static std::string File() { return DllFolder() + "DemoTools2-freerec.cfg"; }
+void Save() {
+    Settings s;
+    {
+        std::lock_guard<std::mutex> g(lock);
+        s = set;
+    }
+    FILE* f = std::fopen(File().c_str(), "wb");
+    if (!f) return;
+    std::fprintf(f, "recorder=%s\nfps=%d\nblur=%d\nsamples=%d\nblur_amount=%.2f\nformat=%d\ncrf=%d\nsound=%d\nstretch=%d\n",
+                 s.recorder == Rec_Hlae ? "hlae" : "dtrecord", s.fps, s.blur ? 1 : 0, s.samples, s.blurAmount, s.format, s.crf, s.sound ? 1 : 0,
+                 s.stretch ? 1 : 0);
+    std::fprintf(f, "custom_options=%s\ncustom_ext=%s\nout_dir=%s\nprefix=%s\n", s.customOptions.c_str(), s.customExt.c_str(), s.outDir.c_str(),
+                 s.prefix.c_str());
+    std::fclose(f);
+}
+static void Load() {
+    Settings s;
+    s.recorder = HlaeLoaded() && !CrashedLastTime(kHlaeStep) ? Rec_Hlae : Rec_DTRecord;
+    if (FILE* f = std::fopen(File().c_str(), "rb")) {
+        char line[1200];
+        while (std::fgets(line, sizeof line, f)) {
+            std::string l = line;
+            while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+            const size_t eq = l.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string k = l.substr(0, eq), v = l.substr(eq + 1);
+            const int n = std::atoi(v.c_str());
+            if (k == "recorder") s.recorder = v == "hlae" && !CrashedLastTime(kHlaeStep) ? Rec_Hlae : Rec_DTRecord;
+            else if (k == "fps") s.fps = std::clamp(n, 1, 1000);
+            else if (k == "blur") s.blur = n != 0;
+            else if (k == "samples") s.samples = std::clamp(n, 2, 64);
+            else if (k == "blur_amount") s.blurAmount = std::clamp((float)std::atof(v.c_str()), 0.1f, 1.f);
+            else if (k == "format") s.format = std::clamp(n, 0, F_Count - 1);
+            else if (k == "crf") s.crf = std::clamp(n, 0, 51);
+            else if (k == "sound") s.sound = n != 0;
+            else if (k == "stretch") s.stretch = n != 0;
+            else if (k == "custom_options") s.customOptions = v;
+            else if (k == "custom_ext") s.customExt = v;
+            else if (k == "out_dir") s.outDir = v;
+            else if (k == "prefix") s.prefix = v.empty() ? "rec" : v;
+        }
+        std::fclose(f);
+    }
+    std::lock_guard<std::mutex> g(lock);
+    set = s;
+}
+
+std::string Check(const Settings& s, std::string* note) {
+    if (note) note->clear();
+    std::string why;
+    const std::string rec = RecorderFor(s.recorder, &why);
+    if (rec.empty()) return why;
+    if (s.format == F_Custom && s.customOptions.find("-c:v") == std::string::npos && s.customOptions.find("-vcodec") == std::string::npos)
+        return "the custom ffmpeg options need a video codec (-c:v ...)";
+    if (rec == "DTRecord" && FfmpegPath().empty()) return "ffmpeg.exe wasn't found - choose it in the Record tab (Output)";
+    if (note) {
+        if (s.sound && rec == "DTRecord" && !MovieWav::Available(nullptr)) *note = "No game sound: CS2's movie sound couldn't be redirected (see DemoTools2.log).";
+        else if (s.sound && kFmt[std::clamp(s.format, 0, F_Count - 1)].seq) *note = "The sound is saved as a WAV next to the image folder.";
+        else if (s.sound && FfmpegPath().empty()) *note = "The sound stays a separate WAV (no ffmpeg found to join it).";
+    }
+    return "";
+}
+
+State Status() {
+    std::lock_guard<std::mutex> g(g_stLock);
+    return g_state;
+}
+static void SetState(const std::string& s) {
+    {
+        std::lock_guard<std::mutex> g(g_stLock);
+        g_state.state = s;
+    }
+    Log("free record: %s", s.c_str());
+}
+static void SetPostF(const std::string& s) {
+    {
+        std::lock_guard<std::mutex> g(g_stLock);
+        g_state.post = s;
+    }
+    if (!s.empty()) Log("free record: %s", s.c_str());
+}
+static void Note(const std::string& s) {
+    std::string t = s;
+    for (char& c : t) if (c == '"' || c == ';') c = ' ';
+    Cmd("echo \"[DemoTools2] " + t + "\"");
+}
+
+void Toggle() { g_req = 3; }
+void Start() { g_req = 1; }
+void Stop() { g_req = 2; }
+bool Running() { return g_running; }
+
+// ------------------------------------------------------------------ one recording (game thread)
+static Settings g_r;                        // the settings it started with
+static bool g_hlae = false;
+static std::string g_dir, g_label, g_ext;   // output folder, file name (no extension), extension
+static std::string g_tmpVideo, g_tmpWav;    // DTRecord: what it writes while recording
+static ULONGLONG g_since = 0, g_startAt = 0;
+static bool g_sound = false;                // the game sound is being recorded
+static bool g_checked = false;              // HLAE: its take folder was seen
+
+static std::string Stamp() {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    char b[40];
+    std::snprintf(b, sizeof b, "%04d-%02d-%02d_%02d-%02d-%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    return b;
+}
+static std::string FinalPath(bool seq) { return g_dir + "\\" + g_label + (seq ? "" : "." + g_ext); }
+
+static void SetupHlaeFree() {
+    char b[160];
+    const bool seq = kFmt[std::clamp(g_r.format, 0, F_Count - 1)].seq;
+    std::string vf;
+    int gw, gh, sw, sh;
+    if (g_r.stretch && GameSize(gw, gh) && StretchSize(gw, gh, sw, sh)) {
+        std::snprintf(b, sizeof b, "-vf scale=%d:%d:flags=lanczos,setsar=1 ", sw, sh);
+        vf = b;
+    }
+    // the file name is written into the options ({AFX_STREAM_PATH} is the stream's folder): every HLAE version
+    // understands it, and the extension is the format's
+    const std::string file = seq ? "{AFX_STREAM_PATH}\\%06d.png" : "{AFX_STREAM_PATH}\\video." + g_ext;
+    const std::string opts = vf + Options(g_r) + (IsMp4Like(g_ext) && g_ext != "mov" ? " -movflags +faststart" : "") + " {QUOTE}" + file + "{QUOTE}";
+    Cmd("mirv_streams record screen settings afxDefault");
+    Cmd("mirv_streams settings remove dt2freeblur");
+    Cmd("mirv_streams settings remove dt2free");
+    Cmd("mirv_streams settings add ffmpeg dt2free \"" + opts + "\"");
+    Cmd("mirv_streams settings edit dt2free options \"" + opts + "\"");
+    if (g_r.blur) {
+        Cmd("mirv_streams settings add sampler dt2freeblur");
+        Cmd("mirv_streams settings edit dt2freeblur settings dt2free");
+        std::snprintf(b, sizeof b, "mirv_streams settings edit dt2freeblur fps %d", g_r.fps);
+        Cmd(b);
+        std::snprintf(b, sizeof b, "mirv_streams settings edit dt2freeblur exposure %.2f", std::clamp(g_r.blurAmount, 0.05f, 1.f));
+        Cmd(b);
+        Cmd("mirv_streams record screen settings dt2freeblur");
+    } else
+        Cmd("mirv_streams record screen settings dt2free");
+    Cmd("mirv_streams record name \"" + g_dir + "\"");
+    Cmd("mirv_streams record screen enabled 1");
+    Cmd(g_r.sound ? "mirv_streams record startMovieWav 1" : "mirv_streams record startMovieWav 0");
+    Cmd("mirv_streams record take \"" + g_label + "_\"");
+}
+
+static void StartNow() {
+    {
+        std::lock_guard<std::mutex> g(lock);
+        g_r = set;
+        if (g_progress.running) {
+            SetState("can't record: the Record tab is recording right now");
+            return;
+        }
+    }
+    std::string note;
+    const std::string why = Check(g_r, &note);
+    if (!why.empty()) { SetState("can't record: " + why); Note("can't record: " + why); return; }
+    g_hlae = RecorderFor(g_r.recorder, nullptr) == "HLAE";
+    g_dir = OutDir();
+    MakeDirs(g_dir);
+    std::string prefix = Safe(g_r.prefix.empty() ? "rec" : g_r.prefix);
+    g_label = prefix + "_" + Stamp();
+    g_ext = Ext(g_r);
+    const bool seq = kFmt[std::clamp(g_r.format, 0, F_Count - 1)].seq;
+    char b[160];
+    const int stepFps = g_r.blur ? g_r.fps * std::clamp(g_r.samples, 2, 64) : g_r.fps;
+    g_sound = false;
+    g_checked = false;
+    if (g_hlae) {
+        SetupHlaeFree();
+        std::snprintf(b, sizeof b, "host_framerate %d", stepFps);
+        Cmd(b);
+        Cmd("snd_mute_losefocus 0");
+        g_since = FileTimeNow();
+        FirstRunBegin(kHlaeStep);
+        Cmd("mirv_streams record start");
+        g_sound = g_r.sound;
+    } else {
+        MakeDirs(g_dir + "\\dt2_takes");
+        if (seq) MakeDirs(FinalPath(true));
+        g_tmpVideo = seq ? FinalPath(true) + "\\%06d.png" : g_dir + "\\dt2_takes\\" + g_label + ".video." + g_ext;
+        g_tmpWav = g_dir + "\\dt2_takes\\" + g_label + ".wav";
+        Capture::Params cp;
+        cp.ffmpeg = FfmpegPath();
+        cp.file = g_tmpVideo;
+        cp.log = g_dir + "\\dt2_takes\\" + g_label + ".ffmpeg.log";
+        cp.fps = g_r.fps;
+        cp.samples = g_r.blur ? std::clamp(g_r.samples, 2, 64) : 1;
+        cp.exposure = std::clamp(g_r.blurAmount, 0.05f, 1.f);
+        cp.crf = g_r.crf;
+        cp.stretch = g_r.stretch;
+        cp.realtime = false;
+        cp.encode = Options(g_r) + (IsMp4Like(g_ext) && g_ext != "mov" ? " -movflags +faststart" : "");
+        std::snprintf(b, sizeof b, "host_framerate %d", stepFps);
+        Cmd(b);
+        Cmd("snd_mute_losefocus 0");
+        std::string w;
+        if (!Capture::Begin(cp, &w)) {
+            Cmd("host_framerate 0");
+            SetState("can't record: " + w);
+            Note("can't record: " + w);
+            return;
+        }
+        if (g_r.sound) {
+            g_sound = MovieWav::Begin(g_tmpWav, &w);
+            if (!g_sound) Log("free record: no game sound (%s)", w.c_str());
+        }
+    }
+    // a player's POV on screen (DemoTools2's POV HUD, or the demo watching a player with no DemoTools2 camera on):
+    // only their kill feed
+    if (Game::IsPlayingDemo()) {
+        bool camOn;
+        {
+            std::lock_guard<std::mutex> g(Calc::lock);
+            camOn = Calc::cam.active;
+        }
+        if (Pov::Mode() != 0 || !camOn) KillFeed::Begin(Pov::WatchedXuid());
+    }
+    g_startAt = GetTickCount64();
+    g_running = true;
+    {
+        std::lock_guard<std::mutex> g(g_stLock);
+        g_state.running = true;
+        g_state.seconds = 0;
+        g_state.recorder = g_hlae ? "HLAE" : "DTRecord";
+        g_state.file = FinalPath(seq);
+        g_state.post.clear();
+    }
+    char d[120];
+    std::snprintf(d, sizeof d, "recording with %s - %d fps%s, %s%s", g_hlae ? "HLAE" : "DTRecord", g_r.fps, g_r.blur ? " with motion blur" : "",
+                  FormatName(g_r.format), g_sound ? ", with game sound" : "");
+    SetState(d);
+    Note(std::string("recording started (") + g_label + ")");
+    if (!note.empty()) Log("free record: %s", note.c_str());
+}
+
+// Background: the files of one recording become the final file(s).
+static void Finish(bool hlae, Settings r, std::string dir, std::string label, std::string ext, std::string tmpVideo, std::string tmpWav,
+                   bool sound, ULONGLONG since) {
+    const bool seq = kFmt[std::clamp(r.format, 0, F_Count - 1)].seq;
+    const std::string ff = FfmpegPath();
+    const std::string dst = dir + "\\" + label + (seq ? "" : "." + ext);
+    const std::string dstWav = dir + "\\" + label + ".wav";
+    SetPostF("finishing " + label + "...");
+    std::string video, wav, take;
+    if (hlae) {
+        for (int i = 0; i < 60 && take.empty(); ++i) {   // HLAE makes its take folder when it starts writing
+            take = NewestTake(dir, label, since);
+            if (take.empty()) Sleep(500);
+        }
+        if (take.empty()) { SetPostF("HLAE wrote nothing for " + label + " (is HLAE updated for this CS2? DTRecord doesn't need it)"); return; }
+        const std::string screen = take + "\\screen";
+        if (seq) {
+            // the frames are done when the folder stops growing
+            long long last = -1;
+            for (int same = 0, i = 0; same < 6 && i < 2400; ++i) {
+                long long n = 0;
+                WIN32_FIND_DATAA f;
+                HANDLE h = FindFirstFileA((screen + "\\*.png").c_str(), &f);
+                if (h != INVALID_HANDLE_VALUE) { do ++n; while (FindNextFileA(h, &f)); FindClose(h); }
+                same = n == last ? same + 1 : 0;
+                last = n;
+                Sleep(500);
+            }
+            video = screen;
+        } else {
+            video = FindFile(screen, ("." + ext).c_str());
+            if (video.empty()) video = FindFile(take, ("." + ext).c_str());
+            if (video.empty() || !WaitFinished(video, 600)) { SetPostF("HLAE's video of " + label + " wasn't found or finished (see " + take + ")"); return; }
+        }
+        wav = take + "\\audio.wav";
+        if (!FileExists(wav)) wav.clear();
+        else WaitFinished(wav, 60);
+    } else {
+        if (seq) {
+            for (int i = 0; i < 2400 && Capture::WritersRunning() > 0; ++i) Sleep(250);   // ffmpeg writes the last frames
+            video = dst;
+        } else {
+            video = tmpVideo;
+            if (!WaitFinished(video, 600)) { SetPostF("the video of " + label + " wasn't finished (see " + dir + "\\dt2_takes)"); return; }
+        }
+        if (sound) {
+            WaitFinished(tmpWav, 60);   // CS2 finishes the movie sound's header after endmovie
+            if (FileExists(tmpWav)) wav = tmpWav;
+        }
+    }
+    bool ok = false;
+    std::string note;
+    if (seq) {
+        if (hlae) ok = MoveFileExA(video.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED) != 0;   // HLAE's frame folder -> <label>
+        else ok = true;
+        if (!wav.empty()) MoveFileExA(wav.c_str(), dstWav.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+        if (!ok) note = " (the frames stay in " + video + ")";
+    } else if (!wav.empty() && !ff.empty()) {
+        const std::string err = dst + ".join.log";
+        const std::string audio = kFmt[std::clamp(r.format, 0, F_Count - 1)].audio;
+        const int code = Run(Q(ff) + " -y -v error -i " + Q(video) + " -i " + Q(wav) + " -map 0:v:0 -map 1:a:0 -c:v copy " + audio + " -af apad -shortest " + Q(dst), err);
+        ok = code == 0 && FileExists(dst);
+        if (ok) {
+            DeleteFileA(err.c_str());
+            DeleteFileA(video.c_str());
+            DeleteFileA(wav.c_str());
+        } else {
+            note = " (picture only - joining the sound failed, see " + err + "; the sound is " + dstWav + ")";
+            MoveFileExA(wav.c_str(), dstWav.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+        }
+    }
+    if (!seq && !ok) {
+        ok = MoveFileExA(video.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED) != 0;
+        if (!wav.empty() && FileExists(wav)) {
+            MoveFileExA(wav.c_str(), dstWav.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+            if (note.empty()) note = " (the sound is " + dstWav + ")";
+        }
+    }
+    if (hlae && !take.empty()) {   // HLAE's emptied take folder
+        RemoveDirectoryA((take + "\\screen").c_str());
+        RemoveDirectoryA(take.c_str());
+    }
+    if (!hlae) DeleteFileA((dir + "\\dt2_takes\\" + label + ".ffmpeg.log").c_str());
+    if (wav.empty() && sound) note += " (no game sound came)";
+    std::lock_guard<std::mutex> g(g_stLock);
+    if (ok) g_state.done.push_back(dst);
+    g_state.post = ok ? "saved " + dst + note : "couldn't save " + label + note;
+    Log("free record: %s", g_state.post.c_str());
+}
+
+static void StopNow(const std::string& why) {
+    if (!g_running) return;
+    g_running = false;
+    KillFeed::End();
+    if (g_hlae) {
+        Cmd("mirv_streams record end");
+        Cmd("host_framerate 0");
+        Cmd("mirv_streams record screen enabled 0");
+        FirstRunEnd(kHlaeStep);
+    } else {
+        Capture::End();
+        if (g_sound) MovieWav::End();
+        Cmd("host_framerate 0");
+    }
+    const double secs = (GetTickCount64() - g_startAt) / 1000.0;
+    {
+        std::lock_guard<std::mutex> g(g_stLock);
+        g_state.running = false;
+        g_state.seconds = secs;
+    }
+    SetState(why);
+    Note(why);
+    std::thread(Finish, g_hlae, g_r, g_dir, g_label, g_ext, g_tmpVideo, g_tmpWav, g_sound, g_since).detach();
+}
+
+void OnFrame() {
+    int r = g_req.exchange(0);
+    if (r == 3) r = g_running ? 2 : 1;
+    if (r == 1 && !g_running) StartNow();
+    else if (r == 2 && g_running) StopNow("stopped - the file is finished in the background");
+    if (!g_running) return;
+    const ULONGLONG now = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> g(g_stLock);
+        g_state.seconds = (now - g_startAt) / 1000.0;
+    }
+    if (g_hlae) {
+        // HLAE took the commands but isn't recording (an HLAE build not updated for this CS2): stop and say so
+        if (!g_checked && now - g_startAt > 5000) {
+            g_checked = true;
+            if (NewestTake(g_dir, g_label, g_since).empty()) {
+                g_hlaeBroken = true;
+                StopNow("stopped: HLAE isn't recording in this CS2 (not updated for it yet?) - set Recorder to DTRecord");
+            } else FirstRunEnd(kHlaeStep);
+        }
+        return;
+    }
+    const std::string err = Capture::Error();
+    if (!err.empty()) { StopNow("stopped: " + err); return; }
+    if (now - g_startAt > 6000 && !Capture::SeenFrames()) StopNow("stopped: no picture came from DirectX 11 (is CS2 in Vulkan mode?)");
+}
+
+static void Cmd2(const Console::Args& a) {
+    const std::string sub = a.size() > 1 ? a[1] : "";
+    if (sub == "start") Start();
+    else if (sub == "stop") Stop();
+    else if (sub.empty() || sub == "toggle") Toggle();
+    else {
+        Console::Print("dt2_rec [start|stop|toggle] - DemoTools2's standalone recorder (the Free record page): records anything until stopped");
+        return;
+    }
+    Console::Print("dt2_rec: %s", sub.empty() ? "toggle" : sub.c_str());
+}
+
+void Init() {
+    Load();
+    Console::Add("dt2_rec", "DemoTools2 standalone recorder: dt2_rec [start|stop] (no argument: start / stop)", &Cmd2);
+}
+
+}  // namespace Free
 
 // ------------------------------------------------------------------ console
 static void CmdRecord(const Console::Args& a) {
@@ -1395,6 +1802,7 @@ static void CmdRecord(const Console::Args& a) {
 }
 void Init() {
     Console::Add("dt2_record", "DemoTools2 recorder: dt2_record start [name] | stop | scan <demo>", &CmdRecord);
+    Free::Init();
     // HLAE only loads DemoTools2: nothing else needs HLAE's own features to work in this CS2 (recording can use
     // DTRecord instead)
     if (HlaeLoaded() && CrashedLastTime(kHlaeStep))
