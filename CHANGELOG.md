@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2
+
+### Fixed
+- **Console commands run unrestricted**, as HLAE runs its own. In CS2's restricted mode, commands not marked as
+  runnable from code can be dropped without a message, and HLAE's `mirv_` commands may not be. This matters for
+  the **HLAE** recorder, which sets up and starts HLAE's recording with `mirv_streams` commands.
+- The HLAE recorder looks for the clip's video in the take's `screen` folder first (HLAE's screen stream), so other
+  stream folders in the take can't be picked by mistake.
+
 ## 2.1 (2026-11-24)
 
 HLAE-update proof. HLAE still loads DemoTools2 (`mirv_loadlibrary`), but after that nothing depends on HLAE being

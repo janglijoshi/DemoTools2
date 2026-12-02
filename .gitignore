@@ -1,0 +1,30 @@
+# Build output (publish the DLL under GitHub Releases, not in the repository)
+build/*
+!build/build.sh
+dist/
+out/
+*.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+*.o
+
+# Visual Studio / CMake
+.vs/
+CMakeFiles/
+CMakeCache.txt
+cmake-build-*/
+*.vcxproj*
+*.sln
+
+# Runtime files DemoTools2 writes next to the DLL
+DemoTools2.cfg
+DemoTools2*.log
+DemoTools2*.step
+DemoTools2-animtest.txt
+DemoTools2-presets/
+
+# Python
+__pycache__/
+*.pyc

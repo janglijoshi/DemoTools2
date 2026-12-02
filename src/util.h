@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#define DEMOTOOLS2_VERSION "2.1"
+#define DEMOTOOLS2_VERSION "2.2"
 
 // ---- logging: DemoTools2.log next to the DLL, and the game console when tier0 exports Msg ----
 void LogInit(HMODULE self);

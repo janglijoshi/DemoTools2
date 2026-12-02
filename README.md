@@ -1,6 +1,6 @@
 <div align="center">
-  <a href="https://youtu.be/bQbu0MUAt7w">
-    <img src="docs/DemoTools2-v2.1-thumbnail.jpg" alt="DemoTools2 tutorial video: Major Update Tutorial on Youtube" width="820">
+  <a href="https://youtu.be/inYPRkl38-4">
+    <img src="docs/tutorial-video.jpg" alt="DemoTools2 tutorial video: before and after of an AK-47 skin. Click to watch on YouTube" width="820">
   </a>
   <h1>DemoTools2</h1>
   <p>
@@ -58,6 +58,12 @@ Cinematics are explained [further down](#record-kill-clips).
   <img src="docs/menu-status.png" alt="Status page: 13 parts working, none limited or off" width="49%">
 </p>
 <p align="center"><sub>The 2.0 window: pick a page in the sidebar. Skins, Record, Cinematics and Status shown.</sub></p>
+
+## 🆕 New in 2.2: fixes
+
+* DemoTools2's console commands now run unrestricted, like HLAE's own, so CS2 can't drop HLAE's `mirv_streams`
+  commands that the **HLAE** recorder sends. The HLAE recorder also finds the clip's video in the take's `screen`
+  folder first. See the [changelog](CHANGELOG.md).
 
 ## 🆕 New in 2.1: HLAE-update proof
 

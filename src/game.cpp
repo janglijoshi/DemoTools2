@@ -1275,7 +1275,9 @@ void ExecuteCommand(const char* cmd) {
     using Fn = void (*)(void*, int, const char*, bool, double, uint64_t);
     if (!engine) return;
     Log("console: %s", cmd);
-    ((Fn)VFunc(engine, I.engineExecuteClientCmd))(engine, 0, cmd, false, NAN, 0);   // queued: runs between frames, not inside ours
+    // unrestricted (true), as HLAE runs its own: restricted, CS2 silently drops every command that isn't marked as
+    // runnable from code - which includes all of HLAE's mirv_ commands. Queued: runs between frames, not inside ours.
+    ((Fn)VFunc(engine, I.engineExecuteClientCmd))(engine, 0, cmd, true, NAN, 0);
 }
 
 // ---------------------------------------------------------------- entities

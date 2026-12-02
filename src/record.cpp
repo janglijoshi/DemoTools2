@@ -691,7 +691,8 @@ static void Worker() {
             const std::string out = OutDir();
             SetPost("finishing " + j.label + "...");
             const std::string take = NewestTake(out, j.label, j.since);
-            const std::string video = take.empty() ? "" : FindFile(take, ".mp4");
+            std::string video = take.empty() ? "" : FindFile(take + "\\screen", ".mp4");   // HLAE's screen stream
+            if (video.empty() && !take.empty()) video = FindFile(take, ".mp4");
             const std::string audio = take.empty() ? "" : take + "\\audio.wav";
             // HLAE's ffmpeg finishes the video after "record end" (long clips: a while)
             if (video.empty() || !WaitFinished(video, 600)) {
