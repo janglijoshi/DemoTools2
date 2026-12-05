@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include "catalog.gen.h"
+#include "images.h"
 #include "console.h"
 #include "extras.gen.h"
 #include "game.h"
@@ -42,6 +43,8 @@ enum Slot : int { SLOT_NONE = 0, SLOT_KNIFE = -1, SLOT_GLOVES = -2, SLOT_AGENT =
 static const int kCatKnives = 5, kCatGloves = 6;
 
 static uint64_t g_player = 0;
+static int g_loadout = -1;            // a saved loadout being edited instead of a player (index in Skins::loadouts)
+static int g_loDelete = -1;           // "Delete" pressed once for this loadout (press again to delete)
 static int g_slot = SLOT_NONE;
 static char g_search[64] = {};
 static char g_addXuid[24] = {};
@@ -111,6 +114,19 @@ static const PlayerInfo* InDemo(uint64_t xuid) {
     for (auto& p : Skins::players) if (p.xuid == xuid) return &p;
     return nullptr;
 }
+// What the middle and right columns edit: the chosen loadout, or the chosen player's skins.
+static PlayerRules* Edited() {
+    if (g_loadout >= 0 && g_loadout < (int)Skins::loadouts.size()) return &Skins::loadouts[g_loadout];
+    g_loadout = -1;
+    return g_player ? &Skins::rules[g_player] : nullptr;
+}
+static void PickPlayer(uint64_t xuid) { g_player = xuid; g_loadout = -1; g_slot = SLOT_NONE; }
+static void PickLoadout(int i) { g_loadout = i; g_player = 0; g_slot = SLOT_NONE; g_loDelete = -1; }
+// A gun this side can't buy (an M4 on the T side, an AK on the CT side) isn't listed there.
+static bool GunOnSide(uint16_t def, int side) {
+    const int team = WeaponTeam(def);
+    return side == Side_Both || !team || team == (side == Side_T ? 2 : 3);
+}
 
 // ------------------------------------------------------------------ shared bits
 static ImU32 RarityU32(int r) { return ImGui::GetColorU32(RarityColor(r)); }
@@ -147,6 +163,72 @@ static void SubHeading(const char* text) {
     ImGui::PopStyleColor();
 }
 
+// ------------------------------------------------------------------ item pictures
+static const char* RarityName(int r) {
+    static const char* const k[] = {"", "Consumer Grade", "Industrial Grade", "Mil-Spec", "Restricted", "Classified", "Covert", "Contraband"};
+    return r >= 1 && r <= 7 ? k[r] : "";
+}
+static const char* Exterior(float w) {
+    return w < 0.07f ? "Factory New" : w < 0.15f ? "Minimal Wear" : w < 0.38f ? "Field-Tested" : w < 0.45f ? "Well-Worn" : "Battle-Scarred";
+}
+// The picture in a box: drawn when it's there, "Loading picture..." while it downloads.
+static void Picture(const std::string& url, ImVec2 box) {
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + box.x, p.y + box.y), ImGui::GetColorU32(ImGuiCol_FrameBg), Ui::S(6));
+    int w = 0, h = 0;
+    const uint64_t tex = Images::Texture(url, &w, &h);
+    if (tex && w > 0 && h > 0) {   // fit, centred, keep its shape
+        const float k = std::min(box.x / w, box.y / h);
+        const ImVec2 sz(w * k, h * k), at(p.x + (box.x - sz.x) * 0.5f, p.y + (box.y - sz.y) * 0.5f);
+        dl->AddImage(ImTextureRef((ImTextureID)tex), at, ImVec2(at.x + sz.x, at.y + sz.y));
+    } else {
+        const char* t = Images::Failed(url) ? "No picture" : "Loading picture...";
+        const ImVec2 ts = ImGui::CalcTextSize(t);
+        dl->AddText(ImVec2(p.x + (box.x - ts.x) * 0.5f, p.y + (box.y - ts.y) * 0.5f), Ui::Col(Ui::kMuted), t);
+    }
+    ImGui::Dummy(box);
+}
+// After an item: while the mouse is on it, its name and picture.
+static void PictureTip(const std::string& url, const char* title, ImU32 titleCol = 0, const char* sub = nullptr) {
+    if (!ImGui::IsItemHovered()) return;
+    ImGui::BeginTooltip();
+    if (title) {
+        if (titleCol) ImGui::PushStyleColor(ImGuiCol_Text, titleCol);
+        ImGui::TextUnformatted(title);
+        if (titleCol) ImGui::PopStyleColor();
+    }
+    if (sub && *sub) Hint("%s", sub);
+    if (Images::enabled && !url.empty()) Picture(url, ImVec2(Ui::S(256), Ui::S(192)));
+    ImGui::EndTooltip();
+}
+// The chosen item at the top of the right column: its picture, name and details.
+static void PreviewCard(const std::string& url, const char* name, ImU32 col, const char* line1, const char* line2 = nullptr) {
+    if (!Images::enabled || url.empty()) return;
+    const float ih = Ui::S(96), iw = ih * 4 / 3, pad = Ui::S(8);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float W = ImGui::GetContentRegionAvail().x;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + W, p.y + ih + pad * 2), ImGui::GetColorU32(ImGuiCol_ChildBg, 0.6f), Ui::S(8));
+    if (col) dl->AddRectFilled(ImVec2(p.x, p.y + Ui::S(6)), ImVec2(p.x + Ui::S(3), p.y + ih + pad * 2 - Ui::S(6)), col, Ui::S(2));
+    ImGui::SetCursorScreenPos(ImVec2(p.x + pad, p.y + pad));
+    Picture(url, ImVec2(iw, ih));
+    ImGui::SetCursorScreenPos(ImVec2(p.x + pad * 2 + iw, p.y + pad + Ui::S(4)));
+    ImGui::BeginGroup();
+    ImGui::PushTextWrapPos(p.x + W - pad - ImGui::GetWindowPos().x);
+    if (col) ImGui::PushStyleColor(ImGuiCol_Text, col);
+    ImGui::PushFont(Ui::bold, 0.f);
+    ImGui::TextUnformatted(name);
+    ImGui::PopFont();
+    if (col) ImGui::PopStyleColor();
+    if (line1 && *line1) Hint("%s", line1);
+    if (line2 && *line2) Hint("%s", line2);
+    ImGui::PopTextWrapPos();
+    ImGui::EndGroup();
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + ih + pad * 2 + Ui::S(6)));
+    ImGui::Dummy(ImVec2(W, 0));
+}
+
 // ------------------------------------------------------------------ left: players
 static void PlayersColumn() {
     Ui::Heading("Players");
@@ -161,7 +243,7 @@ static void PlayersColumn() {
         o.chip = TeamChip(p.team);
         o.chipCol = TeamU32(p.team);
         o.dot = has ? Ui::Col(Ui::kAccent) : 0;
-        if (Ui::Row(id, p.name.c_str(), g_player == p.xuid, o)) { g_player = p.xuid; g_slot = SLOT_NONE; }
+        if (Ui::Row(id, p.name.c_str(), g_player == p.xuid && g_loadout < 0, o)) PickPlayer(p.xuid);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("XUID %llu%s", (unsigned long long)p.xuid, has ? "\nHas skins set" : "");
     }
     if (Skins::demoPlaying && Skins::players.empty()) Hint("No players found yet.");
@@ -176,7 +258,7 @@ static void PlayersColumn() {
         Ui::RowOpts o;
         o.leftCol = Ui::Col(Ui::kMuted);
         o.dot = Ui::Col(Ui::kAccent, 0.6f);
-        if (Ui::Row(id, name.c_str(), g_player == xuid, o)) { g_player = xuid; g_slot = SLOT_NONE; }
+        if (Ui::Row(id, name.c_str(), g_player == xuid && g_loadout < 0, o)) PickPlayer(xuid);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("XUID %llu", (unsigned long long)xuid);
     }
 
@@ -188,12 +270,143 @@ static void PlayersColumn() {
     ImGui::SameLine();
     if (ImGui::Button("Add", ImVec2(-1, 0)) || enter) {
         uint64_t x = std::strtoull(g_addXuid, nullptr, 10);
-        if (x > 76561197960265728ull) { Skins::rules[x]; g_player = x; g_slot = SLOT_NONE; g_addXuid[0] = 0; }
+        if (x > 76561197960265728ull) { Skins::rules[x]; PickPlayer(x); g_addXuid[0] = 0; }
     }
+
+    // Loadouts: named sets of skins to give to any player, in any demo.
+    ImGui::Spacing();
+    Ui::Heading("Loadouts");
+    Hint("Saved sets of skins. Pick one to edit it or give it to players.");
+    ImGui::Spacing();
+    for (int i = 0; i < (int)Skins::loadouts.size(); ++i) {
+        char id[32];
+        std::snprintf(id, sizeof(id), "##lo%d", i);
+        Ui::RowOpts o;
+        o.dot = Ui::Col(Ui::kAccent);
+        if (Ui::Row(id, Skins::loadouts[i].name.c_str(), g_loadout == i, o)) PickLoadout(i);
+    }
+    if (Skins::loadouts.empty()) Hint("No loadouts yet.");
+    const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+    if (ImGui::Button("New empty", ImVec2(half, 0))) {
+        PlayerRules lo;
+        lo.name = "Loadout " + std::to_string(Skins::loadouts.size() + 1);
+        Skins::loadouts.push_back(lo);
+        PickLoadout((int)Skins::loadouts.size() - 1);
+        Changed();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("New random", ImVec2(-1, 0))) {
+        Skins::loadouts.push_back(Skins::RandomLoadout("Random loadout " + std::to_string(Skins::loadouts.size() + 1)));
+        PickLoadout((int)Skins::loadouts.size() - 1);
+        Changed();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A finish for every gun, a knife, gloves and an agent per side - picked at random.");
+}
+
+// Give a loadout to players: one of them, a team, or everyone in this demo.
+static void GiveLoadoutCombo(const PlayerRules& lo) {
+    ImGui::SetNextItemWidth(-1);
+    if (!ImGui::BeginCombo("##give", "Give this loadout to...", ImGuiComboFlags_HeightLarge)) return;
+    Ui::SmoothScroll();
+    auto give = [&](uint64_t xuid, const std::string& name) { Skins::AssignLoadout(lo, xuid, name); };
+    if (!Skins::players.empty()) {
+        SubHeading("In this demo");
+        if (Ui::Row("##gall", "Everyone in this demo", false)) { for (auto& p : Skins::players) give(p.xuid, p.name); Changed(); ImGui::CloseCurrentPopup(); }
+        if (Ui::Row("##gt", "Everyone on T now", false)) { for (auto& p : Skins::players) if (p.team == 2) give(p.xuid, p.name); Changed(); ImGui::CloseCurrentPopup(); }
+        if (Ui::Row("##gct", "Everyone on CT now", false)) { for (auto& p : Skins::players) if (p.team == 3) give(p.xuid, p.name); Changed(); ImGui::CloseCurrentPopup(); }
+        for (auto& p : Skins::players) {
+            char id[48];
+            std::snprintf(id, sizeof(id), "##gp%llu", (unsigned long long)p.xuid);
+            Ui::RowOpts o;
+            o.chip = TeamChip(p.team);
+            o.chipCol = TeamU32(p.team);
+            if (Ui::Row(id, p.name.c_str(), false, o)) { give(p.xuid, p.name); Changed(); ImGui::CloseCurrentPopup(); }
+        }
+    }
+    bool header = false;
+    for (auto& [xuid, pr] : Skins::rules) {
+        if (InDemo(xuid) || pr.Empty()) continue;
+        if (!header) { SubHeading("Saved players"); header = true; }
+        char id[48];
+        std::snprintf(id, sizeof(id), "##gs%llu", (unsigned long long)xuid);
+        const std::string name = pr.name.empty() ? std::to_string(xuid) : pr.name;
+        if (Ui::Row(id, name.c_str(), false)) { give(xuid, pr.name); Changed(); ImGui::CloseCurrentPopup(); }
+    }
+    if (Skins::players.empty() && !header) Hint("Play a demo to see its players, or add a player by XUID on the left.");
+    ImGui::EndCombo();
+}
+
+// The loadout's own bar: its name, give it to players, copy, delete.
+static void LoadoutBar(PlayerRules& lo) {
+    char name[96];
+    std::snprintf(name, sizeof(name), "%s", lo.name.c_str());
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputTextWithHint("##loname", "Loadout name", name, sizeof(name))) { lo.name = name; Changed(); }
+    GiveLoadoutCombo(lo);
+    const float third = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3.f;
+    if (ImGui::Button("Copy", ImVec2(third, 0))) {
+        PlayerRules copy = lo;
+        copy.name += " (copy)";
+        Skins::loadouts.push_back(copy);
+        PickLoadout((int)Skins::loadouts.size() - 1);
+        Changed();
+        return;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Shuffle", ImVec2(third, 0))) {
+        const std::string keep = lo.name;
+        lo = Skins::RandomLoadout(keep);
+        Changed();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Replace everything in this loadout with random skins.");
+    ImGui::SameLine();
+    const bool sure = g_loDelete == g_loadout;
+    if (sure) ImGui::PushStyleColor(ImGuiCol_Text, Ui::kWarn);
+    if (ImGui::Button(sure ? "Sure?" : "Delete", ImVec2(-1, 0))) {
+        if (sure) {
+            Skins::loadouts.erase(Skins::loadouts.begin() + g_loadout);
+            g_loadout = -1;
+            g_loDelete = -1;
+            g_slot = SLOT_NONE;
+            Changed();
+        } else g_loDelete = g_loadout;
+    }
+    if (sure) ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Deletes this loadout. Players it was given to keep their skins.");
+}
+
+// A player's bar: give them a saved loadout, or keep their skins as a new loadout.
+static void PlayerLoadoutBar(PlayerRules& pr, const PlayerInfo* info) {
+    const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+    ImGui::SetNextItemWidth(half);
+    if (ImGui::BeginCombo("##uselo", "Use a loadout...", ImGuiComboFlags_HeightLarge)) {
+        Ui::SmoothScroll();
+        for (int i = 0; i < (int)Skins::loadouts.size(); ++i) {
+            char id[32];
+            std::snprintf(id, sizeof(id), "##ul%d", i);
+            if (Ui::Row(id, Skins::loadouts[i].name.c_str(), false)) {
+                Skins::AssignLoadout(Skins::loadouts[i], g_player, info ? info->name : pr.name);
+                Changed();
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        if (Skins::loadouts.empty()) Hint("No loadouts yet.");
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Replaces this player's skins with a saved loadout.");
+    ImGui::SameLine();
+    if (ImGui::Button("Save as loadout", ImVec2(-1, 0))) {
+        PlayerRules lo = pr;
+        const std::string who = info ? info->name : pr.name;
+        lo.name = (who.empty() ? std::string("Player") : who) + "'s loadout";
+        Skins::loadouts.push_back(lo);
+        Changed();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keeps this player's skins as a loadout you can give to anyone.");
 }
 
 // ------------------------------------------------------------------ middle: what to change
-static void SlotRow(int slot, const char* name, const char* right, ImU32 rightCol, bool inHand) {
+static void SlotRow(int slot, const char* name, const char* right, ImU32 rightCol, bool inHand, const std::string& url = {}) {
     char id[32];
     std::snprintf(id, sizeof(id), "##slot%d", slot);
     Ui::RowOpts o;
@@ -201,19 +414,30 @@ static void SlotRow(int slot, const char* name, const char* right, ImU32 rightCo
     o.rightCol = rightCol;
     o.dot = inHand ? Ui::Col(Ui::kGood) : 0;
     if (Ui::Row(id, name, g_slot == slot, o)) { g_slot = slot; g_search[0] = 0; g_extraSearch[0] = 0; }
-    if (inHand && ImGui::IsItemHovered()) ImGui::SetTooltip("Holding it now");
+    char sub[200];
+    std::snprintf(sub, sizeof sub, "%s%s%s", right ? right : "", right && inHand ? "  ·  " : "", inHand ? "holding it now" : "");
+    PictureTip(url, name, 0, sub);
 }
 
 static void GunsColumn() {
-    if (!g_player) {
+    PlayerRules* edited = Edited();
+    if (!edited) {
         Ui::Heading("Loadout");
-        Hint("Pick a player on the left.");
+        Hint("Pick a player or a loadout on the left.");
         return;
     }
-    PlayerRules& pr = Skins::rules[g_player];
-    const PlayerInfo* info = InDemo(g_player);
-    Ui::Heading(info ? info->name.c_str() : (pr.name.empty() ? "Saved player" : pr.name.c_str()));
-    Hint("%llu%s", (unsigned long long)g_player, info ? (info->team == 2 ? "  ·  playing T now" : info->team == 3 ? "  ·  playing CT now" : "") : "");
+    PlayerRules& pr = *edited;
+    const bool isLoadout = g_loadout >= 0;
+    const PlayerInfo* info = isLoadout ? nullptr : InDemo(g_player);
+    if (isLoadout) {
+        Ui::Heading("Loadout");
+        LoadoutBar(pr);
+        if (g_loadout < 0) return;   // deleted
+    } else {
+        Ui::Heading(info ? info->name.c_str() : (pr.name.empty() ? "Saved player" : pr.name.c_str()));
+        Hint("%llu%s", (unsigned long long)g_player, info ? (info->team == 2 ? "  ·  playing T now" : info->team == 3 ? "  ·  playing CT now" : "") : "");
+        PlayerLoadoutBar(pr, info);
+    }
     ImGui::Spacing();
 
     // Which loadout: both sides, or one side only. A side's own items win; what it doesn't set comes from "Both".
@@ -247,19 +471,22 @@ static void GunsColumn() {
         const CatSkin* s = kn.def ? SkinBy(kn.def, kn.skin.paint) : nullptr;
         std::snprintf(name, sizeof(name), "%s", kn.def ? ItemName(kn.def) : (info && info->knife ? ItemName(info->knife) : "Knife"));
         std::snprintf(right, sizeof(right), "%s%s", s ? s->name : (kn.def ? "no finish" : "unchanged"), knBoth ? "  (both)" : "");
-        SlotRow(SLOT_KNIFE, name, right, s ? RarityU32(s->rarity) : 0, false);
+        SlotRow(SLOT_KNIFE, name, right, s ? RarityU32(s->rarity) : 0, false,
+                kn.def ? Images::Skin(kn.def, kn.skin.paint) : Images::Weapon(info && info->knife ? info->knife : 42));
 
         const ItemRule& gl = L.gloves.def || !sideView ? L.gloves : pr.gloves;
         const bool glBoth = sideView && !L.gloves.def && pr.gloves.def;
         s = gl.def ? SkinBy(gl.def, gl.skin.paint) : nullptr;
         std::snprintf(name, sizeof(name), "%s", gl.def ? ItemName(gl.def) : (info && info->gloves && ItemName(info->gloves) ? ItemName(info->gloves) : "Gloves"));
         std::snprintf(right, sizeof(right), "%s%s", s ? s->name : (gl.def ? "no finish" : "unchanged"), glBoth ? "  (both)" : "");
-        SlotRow(SLOT_GLOVES, name, right, s ? RarityU32(s->rarity) : 0, false);
+        SlotRow(SLOT_GLOVES, name, right, s ? RarityU32(s->rarity) : 0, false,
+                gl.def ? Images::Skin(gl.def, gl.skin.paint) : (info && info->gloves ? Images::Weapon(info->gloves) : std::string()));
 
         // Agents belong to one side, so they are only set on the T side and CT side tabs.
         if (sideView) {
             const CatAgent* a = L.agent.empty() ? nullptr : AgentBy(L.agent);
-            SlotRow(SLOT_AGENT, "Agent", a ? a->name : "unchanged", a ? RarityU32(a->rarity) : 0, false);
+            SlotRow(SLOT_AGENT, "Agent", a ? a->name : "unchanged", a ? RarityU32(a->rarity) : 0, false,
+                    !L.agent.empty() ? Images::Agent(L.agent) : (info ? Images::Agent(info->agent) : std::string()));
         }
     }
 
@@ -277,13 +504,13 @@ static void GunsColumn() {
             for (int st : r->second.stickers) nSt += st != 0;
             std::snprintf(fin, sizeof(fin), "%s%s%s%s", s->name, nSt ? "  +stickers" : "", r->second.charm ? "  +charm" : "", fromBoth ? "  (both)" : "");
         }
-        SlotRow(def, n, s ? fin : nullptr, s ? RarityU32(s->rarity) : 0, inHand);
+        SlotRow(def, n, s ? fin : nullptr, s ? RarityU32(s->rarity) : 0, inHand, Images::Skin(def, s ? (int)s->paint : 0));
     };
     if (info && !info->guns.empty()) {
         SubHeading("Holding now");
         std::vector<uint16_t> shown;
         for (uint16_t def : info->guns) {
-            if (std::find(shown.begin(), shown.end(), def) != shown.end()) continue;
+            if (std::find(shown.begin(), shown.end(), def) != shown.end() || !GunOnSide(def, g_side)) continue;
             shown.push_back(def);
             gunRow(def, true);
         }
@@ -293,12 +520,19 @@ static void GunsColumn() {
         if (c == kCatKnives || c == kCatGloves) continue;
         // how many guns of this category already have a skin on this side
         int set = 0;
-        for (int i = 0; i < kNumWeapons; ++i) if (kWeapons[i].cat == c && L.guns.count(kWeapons[i].def)) ++set;
+        bool any = false;
+        for (int i = 0; i < kNumWeapons; ++i) {
+            if (kWeapons[i].cat != c || !GunOnSide(kWeapons[i].def, g_side)) continue;
+            any = true;
+            if (L.guns.count(kWeapons[i].def)) ++set;
+        }
+        if (!any) continue;
         char label[96];
         if (set) std::snprintf(label, sizeof(label), "%s  (%d)###cat%d", kCategories[c], set, c);
         else std::snprintf(label, sizeof(label), "%s###cat%d", kCategories[c], c);
         if (!ImGui::CollapsingHeader(label)) continue;
-        for (int i = 0; i < kNumWeapons; ++i) if (kWeapons[i].cat == c) gunRow(kWeapons[i].def, false);
+        for (int i = 0; i < kNumWeapons; ++i)
+            if (kWeapons[i].cat == c && GunOnSide(kWeapons[i].def, g_side)) gunRow(kWeapons[i].def, false);
     }
     ImGui::EndChild();
 }
@@ -331,6 +565,7 @@ static bool ModelPicker(ItemRule& rule, int cat, uint16_t current) {
                 if (rule.def != w.def) { rule.def = w.def; rule.skin.paint = 0; changed = true; }
                 ImGui::CloseCurrentPopup();
             }
+            PictureTip(Images::Weapon(w.def), w.name, 0, o.right);
         }
         ImGui::EndCombo();
     }
@@ -362,7 +597,12 @@ static void FinishEditor(uint16_t def, GunSkin* g, Make&& make, bool allowStatTr
             g->wear = std::clamp(g->wear, s.minWear, s.maxWear);
             Changed();
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Paint kit %u", s.paint);
+        {
+            char sub[120];
+            std::snprintf(sub, sizeof sub, "%s  ·  wear %.2f - %.2f  ·  paint kit %u%s", RarityName(s.rarity), s.minWear, s.maxWear, s.paint,
+                          s.legacy ? "  ·  older model" : "");
+            PictureTip(Images::Skin(def, s.paint), s.name, RarityU32(s.rarity), sub);
+        }
     }
     if (!shown) Hint("No finishes match \"%s\".", g_search);
     EndList();
@@ -372,7 +612,11 @@ static void FinishEditor(uint16_t def, GunSkin* g, Make&& make, bool allowStatTr
     const CatSkin* s = SkinBy(def, g->paint);
     float lo = s ? s->minWear : 0.f, hi = s ? s->maxWear : 1.f;
     ImGui::SetNextItemWidth(-1);
-    if (ImGui::SliderFloat("##wear", &g->wear, lo, hi, "Wear %.4f")) Changed();
+    {
+        char fmt[64];
+        std::snprintf(fmt, sizeof fmt, "Wear %%.4f  ·  %s", Exterior(g->wear));
+        if (ImGui::SliderFloat("##wear", &g->wear, lo, hi, fmt)) Changed();
+    }
     static const struct { const char* name; float v; } kWears[] = {{"FN", 0.01f}, {"MW", 0.10f}, {"FT", 0.25f}, {"WW", 0.40f}, {"BS", 0.70f}};
     {   // exterior buttons (only the ones this finish's wear range allows)
         const char* names[5];
@@ -432,6 +676,7 @@ static void AgentPicker(std::string& agent, const PlayerInfo* info) {
             o.right = hasNow ? "has now" : inDemo ? "in this demo" : nullptr;
             o.rightCol = hasNow ? Ui::Col(Ui::kGood) : 0;
             if (Ui::Row(id, a.name, !_stricmp(agent.c_str(), a.model), o)) { agent = a.model; Changed(); }
+            PictureTip(Images::Agent(a.model), a.name, RarityU32(a.rarity), o.right);
         }
     }
     EndList();
@@ -451,6 +696,7 @@ static void StickersEditor(GunSkin& g) {
         const float bh = ImGui::GetTextLineHeight() + Ui::S(11);
         o.width = g.stickers[n] ? w - bh - Ui::S(4) : w;
         if (Ui::Row(id, left, g_stickerSlot == n, o)) g_stickerSlot = n;
+        if (g.stickers[n]) PictureTip(Images::Sticker(g.stickers[n]), o.right, o.rightCol);
         if (g.stickers[n]) {
             ImGui::SameLine(0, Ui::S(4));
             char x[16];
@@ -477,6 +723,7 @@ static void StickersEditor(GunSkin& g) {
             if (g_stickerSlot < 4) ++g_stickerSlot;
             Changed();
         }
+        PictureTip(Images::Sticker((int)st.id), st.name, RarityU32(st.rarity));
     }
     if (matches > shown) Hint("%d more. Type more of the name to narrow it down.", matches - shown);
     if (!matches) Hint("No stickers match \"%s\".", g_extraSearch);
@@ -490,6 +737,7 @@ static void CharmEditor(GunSkin& g) {
         o.right = c ? c->name : (g.charm ? "unknown" : "none");
         o.rightCol = c ? RarityU32(c->rarity) : 0;
         Ui::Row("##curcharm", "Charm", false, o);
+        if (g.charm) PictureTip(Images::Charm(g.charm), o.right, o.rightCol);
     }
     if (g.charm) {
         ImGui::SetNextItemWidth(Ui::S(150));
@@ -508,18 +756,38 @@ static void CharmEditor(GunSkin& g) {
         Ui::RowOpts o;
         o.bar = RarityU32(ch.rarity);
         if (Ui::Row(id, ch.name, g.charm == (int)ch.id, o)) { g.charm = (int)ch.id; Changed(); }
+        PictureTip(Images::Charm((int)ch.id), ch.name, RarityU32(ch.rarity));
     }
     EndList();
 }
 
+// The chosen finish (or the item without one) as a card at the top of the right column.
+static void SkinCard(uint16_t def, const GunSkin* g) {
+    const CatSkin* s = g && g->paint ? SkinBy(def, g->paint) : nullptr;
+    char name[192], l1[128] = {}, l2[192] = {};
+    const char* item = ItemName(def) ? ItemName(def) : "Item";
+    if (s) {
+        std::snprintf(name, sizeof name, "%s | %s", item, s->name);
+        std::snprintf(l1, sizeof l1, "%s  ·  %s (%.4f)", RarityName(s->rarity), Exterior(g->wear), g->wear);
+        int n = std::snprintf(l2, sizeof l2, "Pattern %d", g->seed);
+        if (g->stattrak >= 0) n += std::snprintf(l2 + n, sizeof l2 - n, "  ·  StatTrak %d", g->stattrak);
+        if (!g->nametag.empty() && n < (int)sizeof l2) std::snprintf(l2 + n, sizeof l2 - n, "  ·  \"%s\"", g->nametag.c_str());
+    } else {
+        std::snprintf(name, sizeof name, "%s", item);
+        std::snprintf(l1, sizeof l1, "No finish yet - pick one below.");
+    }
+    PreviewCard(Images::Skin(def, s ? (int)s->paint : 0), name, s ? RarityU32(s->rarity) : 0, l1, l2);
+}
+
 static void SkinColumn() {
-    if (!g_player || g_slot == SLOT_NONE) {
+    PlayerRules* edited = Edited();
+    if (!edited || g_slot == SLOT_NONE) {
         Ui::Heading("Finish");
         Hint("Pick a gun, the knife, the gloves or the agent.");
         return;
     }
-    PlayerRules& pr = Skins::rules[g_player];
-    const PlayerInfo* info = InDemo(g_player);
+    PlayerRules& pr = *edited;
+    const PlayerInfo* info = g_loadout >= 0 ? nullptr : InDemo(g_player);
     Loadout& L = pr.For(g_side);
     const char* sideTag = g_side == Side_T ? "T side" : g_side == Side_CT ? "CT side" : nullptr;
     auto title = [&](const char* name) {
@@ -535,6 +803,11 @@ static void SkinColumn() {
     if (g_slot == SLOT_AGENT) {
         title("Agent");
         if (g_side == Side_Both) { Hint("Agents are set per side: pick T side or CT side."); return; }
+        {
+            const std::string shown = !L.agent.empty() ? L.agent : (info ? info->agent : std::string());
+            const CatAgent* a = shown.empty() ? nullptr : AgentBy(shown);
+            if (a) PreviewCard(Images::Agent(shown), a->name, RarityU32(a->rarity), L.agent.empty() ? "Their own agent (unchanged)" : (g_side == Side_T ? "While they play T" : "While they play CT"));
+        }
         AgentPicker(L.agent, info);
         return;
     }
@@ -552,6 +825,7 @@ static void SkinColumn() {
             return;
         }
         if (knife && current && current != rule.def) Hint("Their %s becomes a %s.", ItemName(current), ItemName(rule.def));
+        SkinCard(rule.def, &rule.skin);
         FinishEditor(rule.def, rule.skin.paint ? &rule.skin : nullptr, [&]() { return &rule.skin; }, knife, knife, knife ? 205.f : 135.f);
         if (ImGui::Button(knife ? "Remove knife" : "Remove gloves")) { rule = ItemRule{}; Changed(); }
         return;
@@ -570,6 +844,7 @@ static void SkinColumn() {
         ImGui::SameLine();
         if (ImGui::SmallButton("Copy it here")) { L.guns[def] = pr.guns[def]; Changed(); return; }
     }
+    SkinCard(def, g ? g : (g_side != Side_Both && pr.guns.count(def) ? &pr.guns[def] : nullptr));
     int& tab = g_gunTab;
     {
         char st[32], ch[32];
@@ -2108,12 +2383,70 @@ static void KillFeedPanel(const char* id) {
     ImGui::PopID();
 }
 
+// The auto cinematic: before the POV, the camera flies from a wide shot into the player's eyes.
+static void CinePanel() {
+    bool save = false;
+    Record::Settings s;
+    {
+        std::lock_guard<std::mutex> g(Record::lock);
+        s = Record::set;
+    }
+    static const char* kWhen[] = {"Off", "Before the first kill", "Before every clip"};
+    save |= Ui::Segmented("##cine_when", kWhen, 3, &s.cine);
+    if (s.cine == 0) {
+        Hint("A short camera flight that ends in the player's eyes, right before their POV - like a highlight intro.");
+    } else {
+        Hint(s.cine == 1 ? "One flight at the start: the first clip (and the joined video) opens with it."
+                         : "Every clip opens with a flight. Kills close together are one clip - turn that off under 3. Clips for one "
+                           "before each kill.");
+        if (Game::CanTrace())
+            Hint("Planned ahead: before each clip the flight's seconds are played once, fast and unrecorded, to see where the "
+                 "player ends up. The camera then comes in on a fixed, wall-checked path that ends in their eyes as the POV "
+                 "starts - it doesn't chase them. Each clip gets a different kind of shot (front, side, behind; low or high). "
+                 "Chase cam and an unzoomed view while it flies (a scoped AWP doesn't zoom it).");
+        else
+            Hint("The camera starts behind the player on the straight stretch of the path they took to where they are, and "
+                 "glides along it into their eyes: open space they walked through, with nothing between the camera and them. "
+                 "A slow glide, then a push into the eyes. A player who held one spot gets no flight (the POV starts right away).");
+        Hint("Beta: still being tuned on real demos - if a flight looks wrong, send the video and DemoTools2.log.");
+        ImGui::PushItemWidth(-Ui::S(130));
+        save |= ImGui::SliderFloat("Length", &s.cineSeconds, 1.f, 8.f, "%.1f s");
+        save |= ImGui::SliderFloat("Max distance", &s.cineDistance, 150.f, 1200.f, "%.0f units");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip(Game::CanTrace() ? "How far out it may start. It starts closer when there's less open space around them\n"
+                                                 "(a corridor, a corner) - it never starts in or behind a wall."
+                                               : "How far behind them it may start. It starts closer when the straight part of their path is shorter\n"
+                                                 "(a corner, a doorway) - it never starts where it can't see them.");
+        ImGui::PopItemWidth();
+        save |= Ui::Toggle("Always 16:9 (also when the game is 4:3)", &s.cineWide);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("A 4:3 (or 5:4) game: the flight is drawn as a true 16:9 picture and the video is 16:9 -\n"
+                              "the POV after it is stretched to 16:9 like a stretched-res player sees it.");
+        if (!Game::CanForceAspect()) Hint("Not available in this CS2 build (see DemoTools2.log): the flight is stretched like the POV.");
+        if (ImGui::Button("Try it now", ImVec2(Ui::S(110), 0))) Record::CinePreview();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Flies into the player the demo is watching now (no recording). Let the demo play: the next seconds\n"
+                                                      "are scouted at 4x first, then it goes back and flies.");
+    }
+    if (save) {
+        {
+            std::lock_guard<std::mutex> g(Record::lock);
+            Record::set.cine = s.cine;
+            Record::set.cineStyle = s.cineStyle;
+            Record::set.cineSeconds = s.cineSeconds;
+            Record::set.cineDistance = s.cineDistance;
+            Record::set.cineHeight = s.cineHeight;
+            Record::set.cineWide = s.cineWide;
+        }
+        Record::SaveSettings();
+    }
+}
+
 static void RecordLeft() {
     const Record::Scan sc = Record::ScanState();
     const Record::Progress pr = Record::Status();
 
     Hint("Records every kill of one player from the demo you are watching, with motion blur, as MP4 files - through HLAE's "
-         "recording or DTRecord, DemoTools2's own (Recorder, under 5. Video).");
+         "recording or DTRecord, DemoTools2's own (Recorder, under 6. Video).");
     Section("1. The demo");
     {
         std::string file = sc.path;
@@ -2178,10 +2511,13 @@ static void RecordLeft() {
         else Hint("The player's own HUD through DemoTools2's POV HUD (Cinematics tab).");
     }
 
-    Section("5. Video");
+    Ui::Section("5. Auto cinematic", "Beta", Ui::kWarn);
+    CinePanel();
+
+    Section("6. Video");
     VideoSettings(true);
 
-    Section("6. Kill feed");
+    Section("7. Kill feed");
     KillFeedPanel("rec");
 
     Section("Output");
@@ -2246,6 +2582,10 @@ static void RecordRight() {
     int on = 0;
     float secs = 0;
     for (auto& c : g_rcClips) if (c.on) { ++on; secs += (c.end - c.start) / 64.f; }
+    {
+        std::lock_guard<std::mutex> g(Record::lock);
+        if (Record::set.cine && on) secs += Record::set.cineSeconds * (Record::set.cine == 1 ? 1 : on);
+    }
 
     if (pr.running) {
         Ui::StatusPill("Recording", Ui::kBad);
@@ -2656,13 +2996,20 @@ static void SkinsPage() {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off: everyone keeps their own player model.");
         ImGui::SameLine(0, Ui::S(18));
         if (Ui::Toggle("Any model", &Skins::settings.anyModel)) g_saveAt = GetTickCount64();
+        const bool anyHovered = ImGui::IsItemHovered();
+        ImGui::SameLine(0, Ui::S(18));
+        if (Ui::Toggle("Pictures", &Images::enabled)) g_saveAt = GetTickCount64();
         if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Pictures of finishes, knives, gloves, stickers, charms and agents when you point at them.\n"
+                              "Each picture is downloaded once from Steam's image servers and kept in DemoTools2's cache\\pictures folder.");
+        if (anyHovered)
             ImGui::SetTooltip("Allow knives, gloves and agents nobody in this demo has.\n"
-                              "DemoTools2 then sets ag2_use_networked_serialization_context_demo 0 so CS2 uses its own\n"
-                              "animation data instead of the demo's (without it, those models crash CS2).\n"
-                              "If player animations look wrong in a demo, turn this off.\n"
-                              "In demos from an older CS2 version this stays off (CS2 crashes there),\n"
-                              "unless 'any_model_old_demos=1' is set in DemoTools2.cfg.");
+                              "Those models need CS2's own animation data (the demo has none for them).\n"
+                              "Demo from this CS2 version: DemoTools2 sets ag2_use_networked_serialization_context_demo 0.\n"
+                              "Older demo (any age): only the added models get CS2's own data; everything the demo\n"
+                              "has keeps the demo's. Each older demo version is tried once: if CS2 crashes within\n"
+                              "30 s, that version goes back to models someone in the demo has.\n"
+                              "If player animations look wrong in a demo, turn this off.");
         const char* refresh = "Refresh now";
         const float bw = ImGui::CalcTextSize(refresh).x + ImGui::GetStyle().FramePadding.x * 2;
         ImGui::SameLine(std::max(ImGui::GetCursorPosX() + Ui::S(12), ImGui::GetContentRegionMax().x - bw));
@@ -2687,7 +3034,7 @@ static void SkinsPage() {
     ImGui::SameLine();
     ImGui::BeginChild("##guns", ImVec2(wSlots, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
     {
-        const float f = Ui::FadeIn("slots", g_player);
+        const float f = Ui::FadeIn("slots", g_player + (uint64_t)(g_loadout + 1) * 0x9E3779B97F4A7C15ull);
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * (0.3f + 0.7f * f));
         GunsColumn();
         ImGui::PopStyleVar();
@@ -2696,7 +3043,7 @@ static void SkinsPage() {
     ImGui::SameLine();
     ImGui::BeginChild("##skin", ImVec2(0, h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
     {
-        const float f = Ui::FadeIn("skin", g_player * 131 + (uint64_t)(g_slot + 8) * 7 + (uint64_t)g_side);
+        const float f = Ui::FadeIn("skin", g_player * 131 + (uint64_t)(g_slot + 8) * 7 + (uint64_t)g_side + (uint64_t)(g_loadout + 1) * 977);
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * (0.3f + 0.7f * f));
         SkinColumn();
         ImGui::PopStyleVar();
@@ -2757,7 +3104,7 @@ static void Sidebar(int offCount, int limitedCount) {
 
 void Draw(bool fillWindow) {
     std::lock_guard<std::mutex> guard(Skins::lock);
-    if (g_saveAt && GetTickCount64() >= g_saveAt) { g_saveAt = 0; Skins::Save(); }
+    if (g_saveAt && GetTickCount64() >= g_saveAt) { g_saveAt = 0; Skins::Save(); Skins::SaveLoadouts(); }
 
     if (fillWindow) {
         ImGui::SetNextWindowPos(ImVec2(0, 0));

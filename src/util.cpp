@@ -53,7 +53,7 @@ static std::set<std::string> g_pending, g_done;
 static std::mutex g_stepLock;
 
 // One file per version: a crash in an older build must not switch anything off in a fixed one.
-static std::string StepFile() { return g_folder + "DemoTools2-" DEMOTOOLS2_VERSION ".step"; }
+static std::string StepFile() { return g_folder + "DemoTools2-" DEMOTOOLS2_VERSION "-" DEMOTOOLS2_BUILD ".step"; }
 static void WriteStepFile() {
     std::string text;
     for (auto& s : g_pending) text += s + "\n";
@@ -140,6 +140,28 @@ static void WriteStack(const CONTEXT& start) {
     }
 }
 
+bool StackHas(const CONTEXT& start, uint64_t address, int frames) {
+    CONTEXT ctx = start;
+    for (int i = 0; i < frames && ctx.Rip; ++i) {
+        if (ctx.Rip == address) return true;
+        DWORD64 imageBase = 0;
+        PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
+        if (!fe) {
+            if (IsBadReadPtr((void*)ctx.Rsp, 8)) break;
+            ctx.Rip = *(DWORD64*)ctx.Rsp;
+            ctx.Rsp += 8;
+        } else {
+            void* handlerData = nullptr;
+            DWORD64 frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, ctx.Rip, fe, &ctx, &handlerData, &frame, nullptr);
+        }
+    }
+    return false;
+}
+
+static void (*g_onCrash)(EXCEPTION_POINTERS*) = nullptr;
+void OnCrash(void (*fn)(EXCEPTION_POINTERS*)) { g_onCrash = fn; }
+
 static void WriteCrumbs() {
     ULONGLONG now = GetTickCount64();
     LONG n = g_crumbNext;
@@ -191,6 +213,7 @@ static LONG CALLBACK CrashHandler(EXCEPTION_POINTERS* ep) {
     Raw("%s%s\n", ts, line);
     WriteStack(*ep->ContextRecord);
     WriteCrumbs();
+    if (g_onCrash) g_onCrash(ep);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

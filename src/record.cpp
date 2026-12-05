@@ -12,6 +12,7 @@
 //   one file.
 #include "record.h"
 #include "calc.h"
+#include "cine.h"
 #include "campath.h"
 #include "capture.h"
 #include "console.h"
@@ -144,14 +145,18 @@ static std::string SettingsFile() { return DllFolder() + "DemoTools2-record.cfg"
 void SaveSettings() {
     int r;
     bool same, sound;
+    Settings s;
     {
         std::lock_guard<std::mutex> g(lock);
         r = set.recorder;
         same = set.samePass;
         sound = set.sound;
+        s = set;
     }
     if (FILE* f = std::fopen(SettingsFile().c_str(), "wb")) {
         std::fprintf(f, "recorder=%s\nsound=%s\n", r == Rec_DTRecord ? "dtrecord" : "hlae", !sound ? "off" : same ? "same" : "second");
+        std::fprintf(f, "cine=%d\ncine_seconds=%.2f\ncine_style=%d\ncine_distance=%.0f\ncine_height=%.0f\ncine_wide=%d\n", s.cine, s.cineSeconds,
+                     s.cineStyle, s.cineDistance, s.cineHeight, s.cineWide ? 1 : 0);
         std::fclose(f);
     }
 }
@@ -159,9 +164,16 @@ static void LoadSettings() {
     // default: HLAE when it is loaded and didn't crash CS2 last time, DTRecord otherwise; a saved choice wins
     int r = HlaeLoaded() && !CrashedLastTime(kHlaeStep) ? Rec_Hlae : Rec_DTRecord;
     bool same = true, sound = true;
+    Settings c;   // the auto cinematic's settings
     if (FILE* f = std::fopen(SettingsFile().c_str(), "rb")) {
         char line[128];
         while (std::fgets(line, sizeof line, f)) {
+            if (std::sscanf(line, "cine=%d", &c.cine) == 1) c.cine = std::clamp(c.cine, 0, 2);
+            else if (std::sscanf(line, "cine_seconds=%f", &c.cineSeconds) == 1) c.cineSeconds = std::clamp(c.cineSeconds, 1.f, 10.f);
+            else if (std::sscanf(line, "cine_style=%d", &c.cineStyle) == 1) c.cineStyle = 0;
+            else if (std::sscanf(line, "cine_distance=%f", &c.cineDistance) == 1) c.cineDistance = std::clamp(c.cineDistance, 100.f, 1500.f);
+            else if (std::sscanf(line, "cine_height=%f", &c.cineHeight) == 1) c.cineHeight = std::clamp(c.cineHeight, 0.f, 800.f);
+            else if (std::strncmp(line, "cine_wide=0", 11) == 0) c.cineWide = false;
             if (std::strncmp(line, "recorder=dtrecord", 17) == 0) r = Rec_DTRecord;
             else if (std::strncmp(line, "recorder=hlae", 13) == 0 && !CrashedLastTime(kHlaeStep)) r = Rec_Hlae;
             else if (std::strncmp(line, "sound=off", 9) == 0) sound = false;
@@ -172,6 +184,12 @@ static void LoadSettings() {
     std::lock_guard<std::mutex> g(lock);
     set.recorder = r;
     set.samePass = same;
+    set.cine = c.cine;
+    set.cineSeconds = c.cineSeconds;
+    set.cineStyle = c.cineStyle;
+    set.cineDistance = c.cineDistance;
+    set.cineHeight = c.cineHeight;
+    set.cineWide = c.cineWide;
     set.sound = sound;
 }
 
@@ -803,7 +821,7 @@ static void Queue(Job j) {
 }
 
 // ------------------------------------------------------------------ recording (game thread)
-enum class St { Idle, Setup, Seek, WaitSeek, Preroll, Rec, HlaeVerify, Finish };
+enum class St { Idle, Setup, Seek, WaitSeek, Scout, Preroll, Rec, HlaeVerify, Finish };
 static St g_st = St::Idle;
 static std::vector<Clip> g_queue;
 static size_t g_cur = 0;
@@ -841,6 +859,21 @@ void Start(const std::vector<Clip>& clips) {
     g_queue = on;
     g_cur = 0;
     g_run = set;
+    // auto cinematic: the clip starts earlier by the flight's length, and its POV starts where the clip used to
+    g_run.cineStyle = 0;   // (2.5's other styles didn't know where walls are)
+    if (g_run.cine && g_run.view != 2) {
+        const int ticks = (int)std::lround(std::clamp(g_run.cineSeconds, 1.f, 10.f) * 64);
+        for (size_t i = 0; i < g_queue.size(); ++i) {
+            if (g_run.cine == 1 && i > 0) break;
+            Clip& c = g_queue[i];
+            c.povStart = c.start;
+            c.start = std::max(0, c.start - ticks);
+            if (c.povStart - c.start < 32) c.povStart = -1;   // the demo starts right there: no room for it
+        }
+        int gw, gh, sw, sh;
+        if (g_run.cineWide && GameSize(gw, gh) && StretchSize(gw, gh, sw, sh)) g_run.stretch = true;   // a 16:9 video
+        Log("record: auto cinematic %.1f s before %s (style %d)", g_run.cineSeconds, g_run.cine == 1 ? "the first clip" : "every clip", g_run.cineStyle);
+    }
     g_progress = Progress{};
     g_progress.running = true;
     g_progress.clips = (int)on.size();
@@ -1005,7 +1038,149 @@ static void SetupView() {
     }
 }
 
+// ---- auto cinematic phase of a clip
+static bool g_cinePhase = false, g_cinePovBack = false;
+static bool g_fastPreroll = false;   // demo_timescale 4 while getting a Follow in flight's path
+static double g_cineT0 = 0, g_cineT1 = 0;
+static size_t g_scoutedClip = (size_t)-1;   // the clip whose flight was scouted (played once, fast, unrecorded)
+static bool g_scoutOn = false;
+// The POV HUD is off while scouting: it makes CS2 treat the player as the local player, and then the player's eye
+// height and view angles CS2 keeps are its own local ones, not the demo's - the flight landed low, looking elsewhere.
+static int g_scoutPovWas = 0;
+static void ScoutPovOff() {
+    g_scoutPovWas = Pov::Mode();
+    if (g_scoutPovWas != 0) Pov::SetMode(0);
+    Cmd("spec_mode 2");   // in their eyes (the plain spectator view)
+}
+static void ScoutPovBack() {
+    if (g_scoutPovWas != 0) Pov::SetMode(g_scoutPovWas);
+    g_scoutPovWas = 0;
+}
+static void CineStart(const Clip& c, int tick) {
+    g_cinePhase = true;
+    g_cinePovBack = false;
+    if (g_run.view == 0) Pov::SetMode(0);   // the demo's own spectator view while flying: the player's body is drawn
+    Cmd("cl_drawhud 0");
+    Cmd("r_drawviewmodel 0");
+    int gw, gh, sw, sh;
+    const bool wide = g_run.cineWide && GameSize(gw, gh) && StretchSize(gw, gh, sw, sh);
+    if (wide) {
+        if (Game::CanForceAspect()) Game::SetForcedAspect(16.f / 9.f);
+        else Log("record: the 16:9 cinematic isn't available in this CS2 - the flight is stretched like the POV");
+    }
+    // started half a second early so the chase cam is in place before the first recorded frame; the flight itself
+    // begins when recording does
+    const double now = Game::CurTime();
+    g_cineT0 = now + std::max(0, c.start - tick) / 64.0;
+    g_cineT1 = now + std::max(c.start - tick + 16, c.povStart - tick) / 64.0;
+    Cine::CineBegin(g_run.xuid, g_cineT0, g_cineT1, g_run.cineStyle, g_run.cineDistance, g_run.cineHeight);
+}
+// Close to the eyes: the POV comes back underneath (it may take a few frames), still hidden by the camera.
+static void CinePovBack() {
+    if (!g_cinePhase || g_cinePovBack) return;
+    g_cinePovBack = true;
+    Cine::CineDropChase();   // first-person spectator view before the POV comes back (it froze when it came back in chase cam)
+    if (g_run.view == 0) Pov::SetMode(1);
+}
+static void CineStop() {
+    if (!g_cinePhase) return;
+    CinePovBack();   // (while the phase is still on: it does nothing once the phase is over - a skipped flight lost the POV HUD)
+    g_cinePhase = false;
+    Cine::CineEnd();
+    Game::SetForcedAspect(0);
+    if (g_run.view == 0) { Cmd("cl_drawhud 1"); Cmd("r_drawviewmodel 1"); }
+    else if (g_run.view == 1) { Cmd("cl_drawhud 0"); Cmd(g_run.hands ? "r_drawviewmodel 1" : "r_drawviewmodel 0"); }
+}
+
+// Try it now: the next seconds are scouted first (played at 4x), then the demo goes back and the flight is flown.
+static std::atomic<int> g_pvAsk{0};
+static uint64_t g_pvXuid = 0;
+static float g_pvSecs = 3, g_pvDist = 420, g_pvHeight = 150;
+static int g_pvState = 0, g_pvTick = 0;   // 1 scouting, 2 going back, 3 flying
+static ULONGLONG g_pvAt = 0;
+static double g_pvEnd = 0;
+void CinePreview() {
+    uint64_t x = Pov::WatchedXuid();
+    if (!x) { Log("record: try the cinematic - the demo isn't watching a player"); return; }
+    Settings s;
+    {
+        std::lock_guard<std::mutex> g(lock);
+        s = set;
+    }
+    g_pvXuid = x;
+    g_pvSecs = std::clamp(s.cineSeconds, 1.f, 10.f);
+    g_pvDist = s.cineDistance;
+    g_pvHeight = s.cineHeight;
+    g_pvAsk = 1;
+}
+static void PreviewFrame(ULONGLONG now) {
+    if (g_pvAsk.exchange(0)) {
+        if (g_progress.running || !Game::IsPlayingDemo()) return;
+        if (g_pvState == 1) { Cine::ScoutEnd(); ScoutPovBack(); Cmd("demo_timescale 1"); }
+        if (g_pvState == 3) Cine::CineEnd();
+        g_pvTick = Game::DemoTick();
+        if (!Game::CanTrace()) {   // nothing to plan with: fly now (Follow in)
+            const double t = Game::CurTime();
+            Cine::CineBegin(g_pvXuid, t, t + g_pvSecs, 0, g_pvDist, g_pvHeight);
+            g_pvEnd = t + g_pvSecs + 0.2;
+            g_pvState = 3;
+            return;
+        }
+        ScoutPovOff();
+        Cine::ScoutBegin(g_pvXuid);
+        Cmd("demo_timescale 4");
+        g_pvAt = now;
+        g_pvState = 1;
+        Log("record: try the cinematic - scouting the next %.1f s", g_pvSecs);
+        return;
+    }
+    if (!g_pvState) return;
+    if (g_progress.running || !Game::IsPlayingDemo()) {
+        if (g_pvState == 1) { Cine::ScoutEnd(); ScoutPovBack(); Cmd("demo_timescale 1"); }
+        if (g_pvState == 3) Cine::CineEnd();
+        g_pvState = 0;
+        return;
+    }
+    const int tick = Game::DemoTick();
+    const int start = g_pvTick + 32;   // the flight starts half a second after the button (time for the chase cam)
+    if (g_pvState == 1) {
+        if (tick >= start + (int)(g_pvSecs * 64) + 24 || now - g_pvAt > 20000) {
+            Cine::ScoutEnd();
+            ScoutPovBack();
+            Cmd("demo_timescale 1");
+            char b[64];
+            std::snprintf(b, sizeof b, "demo_gototick %d", std::max(0, g_pvTick - 32));
+            Cmd(b);
+            Cmd("demo_resume");
+            g_pvAt = now;
+            g_pvState = 2;
+        }
+    } else if (g_pvState == 2) {
+        if (now - g_pvAt < 500) return;
+        if (tick >= g_pvTick - 64 && tick < g_pvTick) return;   // playing up to where scouting began
+        if (tick >= g_pvTick && tick <= start) {
+            const double t = Game::CurTime();
+            Cine::CineBegin(g_pvXuid, t + (start - tick) / 64.0, t + (start - tick) / 64.0 + g_pvSecs, 0, g_pvDist, g_pvHeight);
+            g_pvEnd = t + (start - tick) / 64.0 + g_pvSecs + 0.2;
+            g_pvState = 3;
+        } else if (now - g_pvAt > 8000) {
+            Log("record: try the cinematic - couldn't go back to where it started");
+            g_pvState = 0;
+        }
+    } else if (g_pvState == 3) {
+        if (Game::CurTime() >= g_pvEnd || !Cine::CineActive()) {
+            Cine::CineEnd();
+            g_pvState = 0;
+        }
+    }
+}
+
+static bool g_suspendedCams = false;   // we paused the calc camera / campath for a POV recording
 static void Restore() {
+    if (g_suspendedCams) { g_suspendedCams = false; Calc::SetSuspended(false); }
+    if (g_cinePhase) { g_cinePhase = false; Cine::CineEnd(); Game::SetForcedAspect(0); }
+    if (g_scoutOn) { g_scoutOn = false; Cine::ScoutEnd(); ScoutPovBack(); }
+    if (g_fastPreroll) { g_fastPreroll = false; Cmd("demo_timescale 1"); }
     Cmd("host_framerate 0");
     KillFeed::End();
     if (Capture::Active()) Capture::End();
@@ -1132,6 +1307,7 @@ void OnFrame() {
                         }
         }
     }
+    PreviewFrame(now);   // Try it now (auto cinematic)
     if (g_st == St::Idle) return;
     if (g_stopAsked && g_manual && g_st == St::Rec && g_cur < g_queue.size()) {
         g_stopAsked = false;   // not a cancel: the clip ends at this tick (Rec finishes it normally below)
@@ -1164,11 +1340,21 @@ void OnFrame() {
         return;
     }
     const Clip& c = g_queue[g_cur];
-    const int target = std::max(0, c.start - 192);   // 3 s before, so the players are there when recording starts
+    // 3 s before, so the players are there when recording starts; with a Follow in flight 10 s more (played fast, not
+    // recorded), so the camera knows the path the player took to get there
+    // With wall detection the flight is planned: the clip's flight is first played once at 4x (not recorded) from
+    // just before it to just after the POV starts, noting where the player's eyes are; then the clip is recorded.
+    const bool cineClip = c.povStart > c.start && g_run.view != 2 && g_run.cineStyle == 0;
+    const bool scout = cineClip && Game::CanTrace() && g_scoutedClip != g_cur;
+    const bool trail = cineClip && !Game::CanTrace();   // without it: Follow in needs the player's path from before
+    const int target = scout ? std::max(0, c.start - 64) : std::max(0, c.start - 192 - (trail ? 640 : 0));
     char b[256];
     switch (g_st) {
     case St::Setup:
+        g_scoutedClip = (size_t)-1;
         if (!Setup()) { Finish(("can't record: " + g_setupError).c_str()); return; }
+        // a POV is recorded: the Camera tab's camera, the campath and test cameras can't take (and hold) the view
+        if (g_run.view != 2) { Calc::SetSuspended(true); g_suspendedCams = true; }
         g_tries = 0;
         g_endNow = false;
         if (g_freeze) Cmd("demo_pause");   // the moment stays; only the camera moves
@@ -1191,7 +1377,19 @@ void OnFrame() {
         break;
     case St::WaitSeek:
         if (now - g_at < 700) break;
-        if (tick >= target - 64 && tick < c.start) { g_st = St::Preroll; break; }
+        if (tick >= target - 64 && tick < c.start) {
+            if (scout) {
+                ScoutPovOff();
+                Cine::ScoutBegin(g_run.xuid);
+                g_scoutOn = true;
+                g_fastPreroll = true;
+                Cmd("demo_timescale 4");
+                g_at = now;
+                g_st = St::Scout;
+                State("clip " + std::to_string(g_cur + 1) + ": planning the cinematic");
+            } else g_st = St::Preroll;
+            break;
+        }
         if (now - g_at > 8000) {
             if (++g_tries <= 2) { g_st = St::Seek; break; }
             State("clip " + std::to_string(g_cur + 1) + ": couldn't get there - skipped");
@@ -1200,10 +1398,29 @@ void OnFrame() {
             g_st = St::Seek;
         }
         break;
+    case St::Scout:
+        Pov::SpecXuid(g_run.xuid);
+        if (tick >= c.povStart + 24 || now - g_at > 30000 || tick < c.start - 400) {
+            g_scoutOn = false;
+            Cine::ScoutEnd();
+            ScoutPovBack();
+            g_fastPreroll = false;
+            Cmd("demo_timescale 1");
+            g_scoutedClip = g_cur;   // (if it didn't get there, the flight isn't planned and uses the other camera)
+            g_st = St::Seek;
+        }
+        break;
     case St::Preroll:
         if (g_run.view != 2) Pov::SpecXuid(g_run.xuid);
+        {   // the extra seconds before a Follow in flight go by at 4x (only the player's path is needed from them)
+            const bool fast = trail && tick < c.start - 128;
+            if (fast != g_fastPreroll) { g_fastPreroll = fast; Cmd(fast ? "demo_timescale 4" : "demo_timescale 1"); }
+        }
+        // the cinematic's camera is in place a few ticks before recording starts (its first frame is already the flight)
+        if (c.povStart > c.start && g_run.view != 2 && !g_cinePhase && tick >= c.start - 32) CineStart(c, tick);
         if (tick < c.start) { State("clip " + std::to_string(g_cur + 1) + ": getting ready"); break; }
         // both recorders the same way: the game at a fixed step (frame rate x blur samples)
+        if (g_fastPreroll) { g_fastPreroll = false; Cmd("demo_timescale 1"); }
         std::snprintf(b, sizeof b, "host_framerate %d", g_run.blur ? g_run.fps * std::max(1, g_run.samples) : g_run.fps);
         Cmd(b);
         Cmd("snd_mute_losefocus 0");   // the DemoTools2 window may have the focus: keep CS2's sound on
@@ -1242,6 +1459,12 @@ void OnFrame() {
         break;
     case St::Rec:
         if (g_run.view != 2) Pov::SpecXuid(g_run.xuid);
+        if (g_cinePhase && Cine::CineSkipped()) CineStop();   // no path to fly along: the POV right away
+        if (g_cinePhase) {
+            const double t = Game::CurTime();
+            if (t >= g_cineT0 + 0.92 * (g_cineT1 - g_cineT0)) CinePovBack();
+            if (t >= g_cineT1 || (c.povStart >= 0 && tick >= c.povStart + 16)) CineStop();
+        }
         if (g_freeze && Campath::FrozenDone()) g_endNow = true;   // the path reached its last key
         if (g_dt2) {
             const std::string err = Capture::Error();
@@ -1252,6 +1475,7 @@ void OnFrame() {
             }
             if (tick < c.end && !g_endNow) break;
             // picture and sound end together, then they are joined in the background
+            CineStop();
             Capture::End();
             const bool snd = g_movieSound;
             if (g_movieSound) { MovieWav::End(); g_movieSound = false; }
@@ -1269,6 +1493,7 @@ void OnFrame() {
             else g_hlaeCheck = 1;
         }
         if (tick < c.end && !g_endNow) break;
+        CineStop();
         Cmd("mirv_streams record end");
         Cmd("host_framerate 0");
         if (g_hlaeCheck == 1) {

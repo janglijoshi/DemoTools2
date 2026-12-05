@@ -219,6 +219,27 @@ static DWORD WINAPI Start(LPVOID) {
             HudIcons::Init();
             FirstRunEnd("hud-icons");
         } else Log("HUD weapon list: knife icon fix off this session (CS2 crashed while setting it up last time)");
+        if (!CrashedLastTime("aspect")) {
+            FirstRunBegin("aspect");
+            Game::InstallAspectHook();   // the auto cinematic draws 16:9 in a 4:3 game (passes through until used)
+            FirstRunEnd("aspect");
+        } else Log("16:9 cinematic: off this session (CS2 crashed while setting it up last time)");
+        {
+            const bool trace = Game::CanTrace();   // finds CS2's world trace (the auto cinematic's wall detection)
+            SetFeature("trace", "Auto cinematic (beta): wall detection", trace ? Feat_Ok : Feat_Limited,
+                       trace ? "" : CrashedLastTime("trace") ? "Crashed last time - off for this session (the flight keeps to the player's path)."
+                                                             : "Not found in this CS2 - the flight keeps to the player's own path (see DemoTools2.log).");
+        }
+        if (!CrashedLastTime("anim-mix")) {
+            FirstRunBegin("anim-mix");
+            Game::PrepareAnimDataMix();   // older demos: added models get CS2's own animation data (passes through until used)
+            FirstRunEnd("anim-mix");
+            SetFeature("animmix", "Any model in older demos", Game::CanMixAnimData() ? Feat_Ok : Feat_Limited,
+                       Game::CanMixAnimData() ? "" : "Not found in this CS2 - older demos use only models someone in them has (see DemoTools2.log).");
+        } else {
+            Log("mixed animation data: off this session (CS2 crashed while setting it up last time)");
+            SetFeature("animmix", "Any model in older demos", Feat_Off, "Crashed last time - off for this session.");
+        }
     }
     if (CrashedLastTime("frame-stage")) {
         g_skinsOff = true;

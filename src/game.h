@@ -95,6 +95,22 @@ bool GloveGates(void* item, bool& skip, const char*& model, void*& paint);   // 
 bool UseLocalAnimData();                     // make demo playback use local animation data; false if not possible
 void RestoreAnimData();                      // put that setting back as it was (no-op if never changed)
 bool AnimDataSwitched();                     // UseLocalAnimData changed it and it isn't back yet
+// Older demos: the demo's own animation data for everything it has, CS2's own only for models it doesn't have (knife,
+// glove and agent models DemoTools2 adds). Per animation graph, instead of the global switch above.
+void PrepareAnimDataMix();                   // at start: put the per-graph choice in place (passes through until used)
+void InstallAspectHook();                    // at start: the view can be drawn in another shape (auto cinematic)
+bool CanForceAspect();
+void SetForcedAspect(float aspect);          // width / height of the 3D view, 0 = the game's own (any thread)
+// CS2's own world trace (as its script TraceLine): how far along start -> end the line gets before something solid
+// (0..1), not counting `ignore` (an entity, may be null). Game thread only. False: not available in this CS2.
+bool CanTrace();
+bool TraceLine(const float start[3], const float end[3], void* ignore, float& fraction);
+bool CanMixAnimData();                       // in place in this CS2
+bool UseMixedAnimData(bool on);              // false if it can't be used
+bool MixedAnimData();                        // on now
+int DemoAnimAssets();                        // entries in the playing demo's AnimAssetData table (0: the demo has none, -1: unknown)
+void MixedAnimCounts(int& own, int& demo);   // graphs made with CS2's own data / with the demo's, while mixed was on
+bool CrashInAnimDataMix(const CONTEXT& ctx); // a crash happened while an animation graph's data was being made
 // Demo version vs game version, as CS2 compares them for TrueView. 1: same, 0: older/other version, -1: unknown.
 int DemoIsCurrent(int* demoVersion = nullptr, int* gameVersion = nullptr);
 bool PrecacheModel(const char* path);        // load a model the demo didn't (as the game does for preview gloves)

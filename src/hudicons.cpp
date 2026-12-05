@@ -2,14 +2,20 @@
 // Part of DemoTools2, released under the MIT License - see LICENSE.
 // The HUD's weapon list (right side) with changed knives - see hudicons.h.
 //
-// What CS2 does (found in client.dll): the weapon list keeps one record per weapon - the weapon's handle at +0, its
-// slot at +0x1c, its item definition index at +0x34 (offsets are read from the code below, not assumed). The record
-// is made when the weapon first shows up, with the definition the weapon had then; the icon is worked out from it
-// ("icons/equipment/<definition name>.svg") by one function, and again only when the record's slot changes.
-// A knife changed by DemoTools2 a moment later keeps the default knife's icon.
+// What CS2 does (found in client.dll, build 14201 and older):
+//   Add(list, weaponHandle, itemView, ...)  - puts one weapon into the list. Its icon is chosen right there, once, from
+//       the item's definition ("icons/equipment/<name>.svg"); the function is recognised by the
+//       "weapon-selection-item--rarity-%d" text it uses.
+//   Sync(list, pawn)  - runs on a short timer: entries whose weapon is gone (handle -1, entity missing, other owner)
+//       are removed, then every weapon the pawn has that isn't in the list is added. Its entries: count at +C, array at
+//       +A, 0x48 bytes each, the weapon's handle at +H (read from Sync's code:
+//       movsxd rax,edi; lea rcx,[rax+8*rax]; mov rax,[r15+A]; mov edx,[rax+8*rcx+H]).
+// A knife DemoTools2 changes keeps its handle, so it is never added again and keeps the icon of the knife it was added
+// as (the demo's default knife) - in the POV HUD and in the GOTV HUD alike.
 //
-// So: both calls of that function go through DemoTools2 first, which puts the weapon's current definition into the
-// record; and records made before the change get it too, with their slot reset so the HUD works the icon out again.
+// So: the calls to Add go through DemoTools2, which notes which knife each entry was made for. When a knife is a
+// different one now, its entry's handle is set to -1; the next Sync removes it and adds the knife again, with the new
+// icon. (2.2 - 2.2.6 changed records of another function by mistake: that one is the kill feed's.)
 #include "hudicons.h"
 #include "game.h"
 #include "util.h"
@@ -20,101 +26,121 @@
 
 namespace HudIcons {
 
-using IconFn = uintptr_t (*)(void* hud, void* out, uint8_t* rec, uintptr_t slot);
-static IconFn g_real = nullptr;
-static ptrdiff_t g_defOff = 0;                    // the record's definition index (movzx edx, word [rbx+disp8])
-static ptrdiff_t g_slotOff = 0;                   // the record's slot (cmp [r8+disp8], ebx)
-static ptrdiff_t g_arrOff = 0, g_countOff = 0;    // the HUD's record list and its size
-static void* volatile g_hud = nullptr;            // the weapon list HUD (seen when it works out an icon)
+using AddFn = uintptr_t (*)(void* list, uintptr_t handle, uint8_t* item, uintptr_t a4);
+static AddFn g_add = nullptr;
+static int g_countOff = 0, g_arrOff = 0, g_handleOff = 0;
+static const int kStride = 0x48;
 static bool g_ok = false;
-static int g_fixed = 0;
 
-// The weapon's definition index now (with DemoTools2's knife in place), 0 if not a weapon.
+struct Entry { void* list; uint32_t handle; uint16_t def; };
+static std::mutex g_lock;
+static std::vector<Entry> g_entries;   // what each list entry was made for
+static void* g_lists[8] = {};
+static int g_redone = 0;
+
+static bool IsKnifeDef(uint16_t d) { return d == 41 || d == 42 || d == 59 || (d >= 500 && d < 600); }
+
+// The weapon's definition index now (with DemoTools2's knife in place); 0 if the handle isn't exactly a weapon.
 static uint16_t CurrentDef(uint32_t handle) {
-    if (!handle || handle == 0xffffffffu) return 0;
-    uint8_t* w = (uint8_t*)Game::FromHandle(handle);
+    if (!handle || handle >= 0xfffffffeu) return 0;
+    uint8_t* w = (uint8_t*)Game::FromHandleExact(handle);
     if (!w || !O.econ_AttributeManager) return 0;
+    const char* dn = Game::DesignerName(w);
+    if (!dn || std::strncmp(dn, "weapon_", 7) != 0) return 0;
     uint8_t* item = w + O.econ_AttributeManager + O.container_Item;
     if (!Readable(item + O.item_DefIndex, 2)) return 0;
-    return *(uint16_t*)(item + O.item_DefIndex);
+    const uint16_t def = *(uint16_t*)(item + O.item_DefIndex);
+    return def >= 1 && def < 1000 ? def : 0;
 }
 
-// The record's definition = the weapon's current one. true if it was different.
-static bool Fix(uint8_t* rec) {
-    if (!rec || !Readable(rec, (size_t)g_defOff + 2)) return false;
-    const uint16_t now = CurrentDef(*(uint32_t*)rec);
-    uint16_t& def = *(uint16_t*)(rec + g_defOff);
-    if (!now || now == 0xffff || now == def) return false;
-    def = now;
-    if (g_fixed++ < 6) Log("HUD weapon list: icon of weapon def %u brought up to date", (unsigned)now);
-    return true;
-}
-
-static uintptr_t Hook(void* hud, void* out, uint8_t* rec, uintptr_t slot) {
-    g_hud = hud;
-    Fix(rec);
-    return g_real(hud, out, rec, slot);
-}
-
-// The second caller walks the HUD's record list: "mov rax, [r12+arr]; mov r8, [rdi+rax]; ... cmp [r8+slot], ebx;
-// ... mov [r8+slot], ebx; ... call". Reads the offsets from its bytes (0 if they aren't there).
-static void ReadListOffsets(uint8_t* call) {
-    for (uint8_t* p = call - 0x60; p < call; ++p) {
-        if (!Readable(p, 8)) continue;
-        if (p[0] == 0x49 && p[1] == 0x8B && p[2] == 0x84 && p[3] == 0x24) g_arrOff = *(int32_t*)(p + 4);      // mov rax, [r12+disp32]
-        if (p[0] == 0x41 && p[1] == 0x3B && p[2] == 0x9C && p[3] == 0x24) g_countOff = *(int32_t*)(p + 4);    // cmp ebx, [r12+disp32]
-        if (p[0] == 0x41 && p[1] == 0x39 && p[2] == 0x58) g_slotOff = p[3];                                     // cmp [r8+disp8], ebx
+static uintptr_t AddHook(void* list, uintptr_t handle, uint8_t* item, uintptr_t a4) {
+    const uint32_t h = (uint32_t)handle;
+    if (list && h < 0xfffffffeu && item && O.item_DefIndex && Readable(item + O.item_DefIndex, 2)) {
+        const uint16_t def = *(uint16_t*)(item + O.item_DefIndex);
+        std::lock_guard<std::mutex> g(g_lock);
+        bool known = false;
+        for (void*& l : g_lists) {
+            if (l == list) { known = true; break; }
+            if (!l) { l = list; known = true; break; }
+        }
+        if (!known) g_lists[0] = list;
+        bool found = false;
+        for (Entry& e : g_entries)
+            if (e.list == list && e.handle == h) { e.def = def; found = true; break; }
+        if (!found) {
+            if (g_entries.size() > 512) g_entries.erase(g_entries.begin(), g_entries.begin() + 256);
+            g_entries.push_back({list, h, def});
+        }
     }
-    if (g_arrOff <= 0 || g_countOff <= 0 || g_slotOff <= 0 || g_slotOff >= g_defOff) g_arrOff = g_countOff = g_slotOff = 0;
+    return g_add(list, handle, item, a4);
+}
+
+static uint8_t* FindAddFunction(uint8_t* code, size_t size) {
+    // the text, then the code that uses it (lea r, [rip+text]), then the function's start (after int3 padding)
+    static const char kText[] = "weapon-selection-item--rarity-%d";
+    HMODULE mod = GetModuleHandleA("client.dll");
+    if (!mod) return nullptr;
+    const uint8_t* base = (const uint8_t*)mod;
+    const IMAGE_NT_HEADERS* nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
+    const uint8_t* text = nullptr;
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (int i = 0; i < nt->FileHeader.NumberOfSections && !text; ++i, ++sec) {
+        if (std::memcmp(sec->Name, ".rdata", 6) != 0) continue;
+        const uint8_t* s = base + sec->VirtualAddress;
+        const size_t n = sec->Misc.VirtualSize;
+        for (size_t k = 0; k + sizeof kText <= n; ++k)
+            if (s[k] == 'w' && std::memcmp(s + k, kText, sizeof kText) == 0) { text = s + k; break; }
+    }
+    if (!text) return nullptr;
+    static const uint8_t kStart[] = {0x4C, 0x89, 0x4C, 0x24, 0x20, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08};
+    for (size_t i = 0; i + 7 <= size; ++i) {
+        uint8_t* p = code + i;
+        if ((p[0] != 0x48 && p[0] != 0x4C) || p[1] != 0x8D || (p[2] & 0xC7) != 0x05) continue;   // lea r, [rip+x]
+        if (p + 7 + *(int32_t*)(p + 3) != text) continue;
+        for (uint8_t* s = p; s > p - 0x2000 && s > code; --s)
+            if (((uintptr_t)s & 15) == 0 && s[-1] == 0xCC) {   // mov [rsp+20],r9; mov [rsp+18],r8; mov [rsp+8],rcx
+                if (std::memcmp(s, kStart, sizeof kStart) == 0) return s;
+                break;
+            }
+    }
+    return nullptr;
 }
 
 void Init() {
     uint8_t* code = nullptr;
     size_t size = 0;
     if (!Game::ClientCode(code, size)) return;
-    // the icon path string and the code that uses it right after looking up the record's definition:
-    //   movzx edx, word [rbx+def] ; mov r8b, 1 ; mov rcx, rax ; call GetItemDefinition ; test rax, rax ; je ;
-    //   mov ecx, 0xffff ; cmp [rax+0x10], cx ; ... lea rdx, ["file://{images}/icons/equipment/%s.svg"]
-    static const uint8_t kSig[] = {0x41, 0xB0, 0x01, 0x48, 0x8B, 0xC8, 0xE8};
-    std::vector<uint8_t*> hits;
-    for (size_t i = 4; i + 40 <= size; ++i) {
-        uint8_t* p = code + i;
-        if (p[-4] != 0x0F || p[-3] != 0xB7 || p[-2] != 0x53 || std::memcmp(p, kSig, sizeof kSig) != 0) continue;
-        uint8_t* q = p + 11;   // after the call
-        if (q[0] != 0x48 || q[1] != 0x85 || q[2] != 0xC0 || q[5] != 0xB9 || *(uint32_t*)(q + 6) != 0xffff) continue;
-        // the lea of the icon string within the next 0x40 bytes
-        bool icon = false;
-        for (uint8_t* l = q; l < q + 0x40 && !icon; ++l) {
-            if (l[0] != 0x48 || l[1] != 0x8D || l[2] != 0x15) continue;
-            const char* s = (const char*)(l + 7 + *(int32_t*)(l + 3));
-            icon = Readable(s, 40) && std::strncmp(s, "file://{images}/icons/equipment/%s.svg", 38) == 0;
-        }
-        if (icon) hits.push_back(p);
-    }
-    if (hits.size() != 1) { Log("HUD weapon list: %zu match(es) for its icon code (1 expected) - knife icons not fixed", hits.size()); return; }
-    g_defOff = hits[0][-1];
-    // the function's start: a 16-byte boundary right after int3 padding; it must take the record in r8 (mov rbx, r8)
-    uint8_t* fn = nullptr;
-    for (uint8_t* s = hits[0]; s > hits[0] - 0x400 && s > code; --s)
-        if (((uintptr_t)s & 15) == 0 && s[-1] == 0xCC) { fn = s; break; }
-    bool takesR8 = false;
-    for (uint8_t* p = fn; fn && p < fn + 0x40 && !takesR8; ++p) takesR8 = p[0] == 0x49 && p[1] == 0x8B && p[2] == 0xD8;   // mov rbx, r8
-    if (!fn || !takesR8) { Log("HUD weapon list: its icon function wasn't recognised - knife icons not fixed"); return; }
+    uint8_t* fn = FindAddFunction(code, size);
+    if (!fn) { Log("HUD weapon list: its add function wasn't found - knife icons not fixed"); return; }
     std::vector<uint8_t*> calls;
     for (size_t i = 0; i + 5 <= size; ++i)
         if (code[i] == 0xE8 && code + i + 5 + *(int32_t*)(code + i + 1) == fn) calls.push_back(code + i);
-    if (calls.empty() || calls.size() > 4) { Log("HUD weapon list: %zu call(s) of its icon function - knife icons not fixed", calls.size()); return; }
-    for (uint8_t* c : calls) if (!g_arrOff) ReadListOffsets(c);
+    if (calls.empty() || calls.size() > 4) { Log("HUD weapon list: %zu call(s) of its add function - knife icons not fixed", calls.size()); return; }
+    // the list's layout, from Sync (the caller that walks the list before adding)
+    for (uint8_t* c : calls)
+        for (uint8_t* b = c - 0x500; b < c && !g_arrOff; ++b)
+            if (b[0] == 0x48 && b[1] == 0x63 && b[2] == 0xC7 && b[3] == 0x48 && b[4] == 0x8D && b[5] == 0x0C && b[6] == 0xC0 && b[7] == 0x49 &&
+                b[8] == 0x8B && b[9] == 0x47 && b[11] == 0x8B && b[12] == 0x54 && b[13] == 0xC8) {
+                g_arrOff = b[10];
+                g_handleOff = b[14];
+                for (uint8_t* q = b; q < b + 0xC0; ++q)   // cmp edi, [r15+C]
+                    if (q[0] == 0x41 && q[1] == 0x3B && q[2] == 0x7F) { g_countOff = q[3]; break; }
+            }
+    if (!g_arrOff || !g_countOff || g_handleOff + 4 > kStride) {
+        Log("HUD weapon list: its entries weren't recognised - knife icons not fixed");
+        g_arrOff = g_countOff = g_handleOff = 0;
+        return;
+    }
+    g_add = (AddFn)fn;
     uint8_t* jump = AllocNear(fn);
     if (!jump) return;
-    {   // jmp [rip+0]; dq Hook
+    {   // jmp [rip+0]; dq AddHook
         const uint8_t j[6] = {0xFF, 0x25, 0, 0, 0, 0};
-        void* target = (void*)&Hook;
+        void* target = (void*)&AddHook;
         std::memcpy(jump, j, 6);
         std::memcpy(jump + 6, &target, 8);
         FlushInstructionCache(GetCurrentProcess(), jump, 14);
     }
-    g_real = (IconFn)fn;
     int patched = 0;
     for (uint8_t* c : calls) {
         const int64_t rel = (int64_t)(jump - (c + 5));
@@ -127,29 +153,42 @@ void Init() {
         FlushInstructionCache(GetCurrentProcess(), c, 5);
         ++patched;
     }
-    g_ok = patched > 0;
-    Log("HUD weapon list: icon function at client.dll+0x%llx (definition +0x%x, slot +0x%x, list +0x%x/+0x%x), %d of %zu call(s) redirected",
-        (unsigned long long)(fn - (uint8_t*)GetModuleHandleA("client.dll")), (unsigned)g_defOff, (unsigned)g_slotOff, (unsigned)g_arrOff,
-        (unsigned)g_countOff, patched, calls.size());
+    g_ok = patched == (int)calls.size();
+    Log("HUD weapon list: add function at client.dll+0x%llx (entries: count +0x%x, array +0x%x, handle +0x%x), %d of %zu call(s) redirected",
+        (unsigned long long)(fn - (uint8_t*)GetModuleHandleA("client.dll")), (unsigned)g_countOff, (unsigned)g_arrOff, (unsigned)g_handleOff,
+        patched, calls.size());
 }
 
-// Records made before a knife was changed: their definition is put right and their slot reset, so the HUD works
-// out the icon again the next time it goes through its list. Game thread, a few times a second.
+// Entries made for a knife that is another one now: handle -1, so the list's next update removes the entry and adds
+// the knife again with its icon. Game thread, a few times a second.
 void OnFrame() {
-    if (!g_ok || !g_arrOff) return;
+    if (!g_ok) return;
     static ULONGLONG next = 0;
     const ULONGLONG now = GetTickCount64();
     if (now < next) return;
-    next = now + 250;
-    uint8_t* hud = (uint8_t*)g_hud;
-    if (!hud || !Readable(hud + g_arrOff, 8) || !Readable(hud + g_countOff, 4)) return;
-    const int n = *(int*)(hud + g_countOff);
-    uint8_t** recs = *(uint8_t***)(hud + g_arrOff);
-    if (n <= 0 || n > 64 || !Readable(recs, (size_t)n * 8)) return;
-    for (int i = 0; i < n; ++i) {
-        uint8_t* rec = recs[i];
-        if (!rec || !Readable(rec, (size_t)g_defOff + 2)) continue;
-        if (Fix(rec)) *(int32_t*)(rec + g_slotOff) = -1;   // "slot changed": the HUD works the icon out again
+    next = now + 200;
+    std::lock_guard<std::mutex> g(g_lock);
+    for (void*& listPtr : g_lists) {
+        uint8_t* list = (uint8_t*)listPtr;
+        if (!list) continue;
+        if (!Readable(list + g_countOff, 4) || !Readable(list + g_arrOff, 8)) { listPtr = nullptr; continue; }
+        const int n = *(int*)(list + g_countOff);
+        uint8_t* arr = *(uint8_t**)(list + g_arrOff);
+        if (n <= 0 || n > 64 || !arr || !Readable(arr, (size_t)n * kStride)) continue;
+        for (int i = 0; i < n; ++i) {
+            uint32_t& h = *(uint32_t*)(arr + i * kStride + g_handleOff);
+            if (h >= 0xfffffffeu) continue;
+            for (auto e = g_entries.begin(); e != g_entries.end(); ++e) {
+                if (e->list != list || e->handle != h) continue;
+                const uint16_t cur = CurrentDef(h);
+                if (cur && cur != e->def && (IsKnifeDef(cur) || IsKnifeDef(e->def))) {
+                    if (g_redone++ < 6) Log("HUD weapon list: knife %u was shown as %u - its entry is made again", (unsigned)cur, (unsigned)e->def);
+                    h = 0xffffffffu;   // "weapon gone": removed and added again by the list's next update
+                    g_entries.erase(e);
+                }
+                break;
+            }
+        }
     }
 }
 

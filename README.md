@@ -44,9 +44,11 @@ Cinematics are explained [further down](#record-kill-clips).
 | 🏷️ **Stickers** | Up to 5 per gun, searchable across 11,000+ stickers |
 | 🔑 **Charms** | Any charm, with a pattern number |
 | 🔄 **T / CT loadouts** | Different skins per side, switched automatically at half time |
+| 🎒 **Saved loadouts** | Named sets of skins you give to any player in any demo, two random ones to start |
+| 🖼️ **Item pictures** | Point at a finish, knife, sticker, charm or agent to see it |
 | 🎯 **Only your guns** | Only guns the player owns change; a gun picked up from someone else keeps its skin |
-| 🕰️ **Older demos** | Works with demos recorded on earlier CS2 versions |
-| 🎞️ **Record** | Every kill of one player, found in the demo file, recorded by itself to MP4 with motion blur (one file per clip and/or all joined), 4:3 stretched to 16:9 |
+| 🕰️ **Older demos** | Works with demos recorded on earlier CS2 versions - any knife, glove and agent included |
+| 🎞️ **Record** | Every kill of one player, found in the demo file, recorded by itself to MP4 with motion blur (one file per clip and/or all joined), 4:3 stretched to 16:9, with an auto cinematic intro (beta) |
 | ⏺️ **Free record** | Record anything - a demo, a match, the menu - with one key: any frame rate, MP4 / MOV / MKV / AVI / PNG, with or without sound |
 | 💀 **Kill feed** | While a player's POV is recorded: only their death notices, your colours and display time |
 | 🎬 **Cinematics** | Build a campath with the demo paused and let DemoTools2 time it; hotkeys, orbit and dolly moves, HLAE campath files, and recording the path to MP4 |
@@ -60,6 +62,31 @@ Cinematics are explained [further down](#record-kill-clips).
   <img src="docs/menu-status.png" alt="Status page: 13 parts working, none limited or off" width="49%">
 </p>
 <p align="center"><sub>Pick a page in the sidebar. Skins, Record, Cinematics and Status shown.</sub></p>
+
+## 🆕 New in 2.3
+
+<p align="center">
+  <img src="docs/auto-cinematic.gif" alt="Auto cinematic (beta) on Anubis: the camera flies in from a wide shot of the player walking through the courtyard, comes round the corner into their eyes, and the POV with the MP9 takes over for the kill" width="820">
+</p>
+
+* **Older demos after the AnimGraph2 update:** knife, glove and agent models nobody in the demo has work in demos from
+  **any older CS2 version** again: the demo keeps its own animation data and only the models you add get CS2's. See
+  [Older demos](#older-demos).
+* **Skin loadouts** on the Skins page: named sets of skins (both sides, T side, CT side, knife, gloves, agents) that you
+  give to one player, a team or everyone, in any demo. The first start of 2.3 makes **two random loadouts**. See
+  [Loadouts](#loadouts).
+* **Item pictures:** point at any finish, knife, glove type, sticker, charm or agent on the Skins page to see it, with
+  its rarity, wear range and paint kit; the item you picked shows as a card. Downloaded once and kept in
+  `cache\pictures` (turn off with **Pictures** in the Skins toolbar).
+* **Auto cinematic for POV clips (beta)** (Record tab, 5. Auto cinematic): before the POV, the camera flies from a wide
+  shot into the player's eyes and the POV takes over - like a highlight intro. Before the first kill only, or before
+  every clip. Each flight is scouted first and comes in on a fixed, wall-checked path that ends in the player's eyes;
+  chase cam and an unzoomed view while it flies (scoped AWPs); always 16:9 if you like. See
+  [Auto cinematic](#auto-cinematic-beta).
+* **Major bug fixes:** the HUD's weapon list shows the knife the player really has (POV and GOTV HUD, also after
+  jumping around the demo); the T side tab only lists T guns and the CT side tab only CT guns; crashes in older demos
+  with added knives are gone. See the [changelog](CHANGELOG.md).
+* UI improvements across the window.
 
 ## 🆕 New in 2.2: Free record, DTRecord like HLAE, fixes
 
@@ -235,6 +262,59 @@ each clip is finished. If joining picture and sound fails, the sound is kept nex
 is in `<clip>.mp4.join.log`.
 
 DTRecord needs CS2 in **DirectX 11** mode, which is the default. With `-vulkan` in the launch options, use HLAE.
+
+## Auto cinematic (beta)
+
+> **Beta.** The auto cinematic is new and still being tuned on real demos. If a flight looks wrong, please
+> [report it](https://github.com/janglijoshi/DemoTools2/issues) with the video and `DemoTools2.log`.
+
+<p align="center">
+  <img src="docs/auto-cinematic.gif" alt="Auto cinematic (beta) on Anubis: the camera flies in from a wide shot of the player walking through the courtyard, comes round the corner into their eyes, and the POV with the MP9 takes over for the kill" width="640">
+</p>
+
+**Record tab, 5. Auto cinematic.** Each clip that gets one starts a little earlier: for *Length* seconds the camera
+flies from a wide shot into the recorded player's eyes - slowly at first, keeping them in the picture, then faster and
+faster - and ends exactly in their eyes, looking where they look. There the POV (with or without HUD, as set in 4. View)
+takes over, so the kill itself is unchanged.
+
+* **When:** *Before the first kill* (the first clip, and so the joined video, opens with it) or *Before every clip*.
+  Kills close together are one clip; turn off *Kills close together in one clip* under 3. Clips for a flight before
+  each kill.
+* **Planned, not chasing:** before each clip with a flight, the recorder plays the flight's seconds once at
+  4x (not recorded) and notes where the player's eyes are at every moment (with the POV HUD off,
+  each one checked against the floor under it). The flight is then planned
+  ahead: it ends exactly in their eyes when the POV starts, on a path fixed in the world, so it doesn't react
+  to their steps and turns - they move through the shot and arrive where the camera arrives.
+* **Different shots:** the planner looks at six kinds of shot - from in front of them (swinging round to behind as it
+  closes in), from a side, from behind; low (about their height) or high - and takes a good one of a kind the last
+  clips didn't use, so the flights don't all start behind or above the player.
+* **Walls are detected** with CS2's own world trace (the one the game's scripts use). Every direction is measured for
+  open space, and every path is checked for walls every few degrees of its turn before it is used: the camera keeps
+  24 units off walls. Of the paths that fit, the good ones keep the player in the picture (nothing solid between),
+  start far out, stay off the route they run and already look roughly where they will look at the end. If there's
+  less than 120 units of open space around where they end up, that clip gets no flight and the POV starts right away.
+* **Smooth:** a gentle start, a soft arrival, and a calm aim that turns into their view over the last two thirds.
+* **Scoped AWP:** the flight uses the chase cam (third person) from before it starts until just before it reaches them, and the
+  field of view stays unzoomed - a player opening a scope doesn't zoom the flight.
+* **Try it now** scouts too: it plays the next seconds at 4x, goes back, and flies.
+* **Without the trace** (if a CS2 update moves it, *Status* and `DemoTools2.log` say so): it flies along the player's
+  own path - the straight stretch they walked to where they are now. They walked through it, so it is open space. The
+  recorder plays the 10 s before the flight at 4x (unrecorded) so it knows that path. A player who held one spot gets
+  no flight in that clip.
+* **Their body** is drawn while the camera is behind them and hidden before it reaches them.
+* **Its own camera:** the flight takes the game's view by itself - the calcs, the campath and the Camera tab's
+  camera don't run while it flies, so none of them can hold the view when it ends. While a POV is recorded, the Camera
+  tab's camera and the campath are paused (*Camera* shows "paused") and come back when the recording is done.
+* **Smooth:** a slow glide first, then a push that speeds up and eases into the eyes; position and aim go through a
+  soft spring, so the player's steps, strafes and flicks don't shake the picture. Motion blur (6. Video) smooths the
+  push like in a highlight video.
+* **Always 16:9:** in a 4:3 or 5:4 game the flight is drawn as a true 16:9 picture (CS2 is told the screen is 16:9
+  while it flies) and the video is 16:9; the POV after it is stretched to 16:9 like a stretched-res player sees it.
+  In a 16:9 game nothing changes. If a CS2 update moves what this needs, `DemoTools2.log` says so and the flight is
+  stretched like the POV.
+* While it flies, the HUD and the first-person gun are hidden and the demo shows the player's body; they come back for
+  the POV.
+* **Try it now** flies into the player the demo is watching, without recording (let the demo play; it scouts first).
 
 ## Kill feed while recording a POV
 
@@ -548,6 +628,27 @@ The three buttons above the item list choose which loadout you edit:
 The side is the player's team at that moment, so after the half-time switch the other loadout is used by itself. A
 dropped gun follows its owner's side.
 
+The T side tab lists only the guns T can buy and the CT side tab only CT guns; guns both sides can buy (Desert Eagle,
+AWP, P90...) are on both. *Both sides* lists every gun.
+
+## Loadouts
+
+A loadout is a named set of skins, built like a player's: *Both sides*, *T side* and *CT side*, with the knife, the
+gloves and an agent per side. Loadouts are listed under **Loadouts** at the bottom of the Players column and saved in
+`DemoTools2-loadouts.cfg`, so they are there in every demo.
+
+* **Make one:** *New empty* (build it like a player's), *New random* (a finish for every gun, a knife, gloves and an
+  agent per side, picked at random), or pick a player and press *Save as loadout* to keep their skins.
+* **Edit one:** pick it in the list; the middle and right columns edit it like a player. Rename it at the top. *Copy*
+  makes a copy, *Shuffle* replaces it with random skins, *Delete* (press twice) removes it.
+* **Give it:** with a loadout picked, *Give this loadout to...* lists everyone in this demo, *Everyone on T now*,
+  *Everyone on CT now*, *Everyone in this demo*, and saved players from other demos. With a player picked, *Use a
+  loadout...* does the same for that player.
+
+Giving a loadout copies it: the player's skins are replaced by the loadout's, and later changes to the loadout don't
+change players it was already given to (give it again to update them). The first start of DemoTools2 2.3 makes two
+random loadouts.
+
 ## Stickers and charms
 
 Choose a finish first, then open the gun's **Stickers** tab: click a slot (1 to 5), then a sticker (search by name,
@@ -598,27 +699,38 @@ The separate window can't interfere with HLAE or with your recordings: it never 
 
 CS2 plays demos with the demo's own animation data, which only covers the knife and glove models its players used.
 A model outside that list makes CS2 crash a few seconds later (traced to the demo's AnimAssetData table). With
-**Any model** ticked (the default), DemoTools2 switches demo playback to CS2's own animation data while such a model is
-in use (it sets the game's `ag2_use_networked_serialization_context_demo` setting to 0 directly; the console command
-alone did not take effect). Then every knife and
-glove type works. Models some player in the demo already has are marked **in this demo** in the pickers; those work
+**Any model** ticked (the default), DemoTools2 gives such a model CS2's own animation data while it is in use: in a demo
+from this CS2 version by switching demo playback to it (the game's `ag2_use_networked_serialization_context_demo` setting
+set to 0 directly; the console command alone did not take effect), in an older demo only for the added models (see
+"Older demos"). Then every knife, glove and agent works. Models some player in the demo already has are marked **in this demo** in the pickers; those work
 even with Any model off. If player animations ever look wrong, untick Any model and restart the demo.
 
 ## Older demos
 
-Demos recorded with an older CS2 version play fine with DemoTools2: gun skins, knife finishes, gloves, StatTrak and
-name tags all work. The only question is knife and glove **models nobody in that demo has**: those need CS2's own
-animation data, and when a demo is much older its animation data no longer matches, so CS2 crashes (seen with a demo 16
-versions old).
+Demos recorded with an older CS2 version play with DemoTools2 like new ones: gun skins, knife finishes, gloves, StatTrak
+and name tags all work, and so do knife, glove and agent **models nobody in that demo has**.
 
-* Demos up to **5 versions** older (`any_model_versions_back` in `DemoTools2.cfg`) may use any model. The first time
-  for each demo version DemoTools2 notes it in `DemoTools2-animtest.txt`; after 30 s without a crash that version is
-  remembered as working (`anim_ok_versions`). If CS2 crashes or is closed in those 30 s, the next start remembers the
-  version as not working (`anim_bad_versions`) and never tries it again.
-* Older demos, and versions that crashed, offer only the knife and glove models marked **in this demo**; the window
-  shows "older demo". `any_model_old_demos=1` allows any model in every demo (expect crashes).
+Those models need CS2's own animation data. In a demo from this CS2 version DemoTools2 simply switches the whole demo to
+it. In an older demo that would crash CS2 (the players the demo recorded no longer match CS2's own data), so DemoTools2
+mixes instead: **everything the demo has keeps the demo's own animation data, and only the models you add get CS2's**.
+Older demos that carry no animation table at all (recorded before CS2 started putting one into demos) have no data for
+any model, so there nothing changes for the demo's own players either.
 
-DemoTools2 compares the versions the way CS2 does for TrueView (`demo version ..., game version ...` in the log).
+* Every older demo version is tried once. DemoTools2 notes it in `DemoTools2-animtest.txt`; after 30 s without a crash
+  the version is remembered as working (`mixed_ok_versions` in `DemoTools2.cfg`). If CS2 crashes or is closed in those
+  30 s - or crashes later while making animation data - the next start remembers it as not working
+  (`mixed_bad_versions`), and that version goes back to the models marked **in this demo** (the window shows "older
+  demo"). Delete the number from `mixed_bad_versions` to try again.
+* `old_demos_mixed=0` in `DemoTools2.cfg` turns the mixing off and brings back the old rules: any model only in demos up
+  to **5 versions** older (`any_model_versions_back`, learned in `anim_ok_versions` / `anim_bad_versions`);
+  `any_model_old_demos=1` allows the whole-demo switch in every demo (expect crashes).
+* `DemoTools2.log` shows `demo version ..., game version ..., animation table with N entries` (or "no animation table")
+  and, after 30 s, how many models got CS2's own data.
+
+DemoTools2 compares the versions the way CS2 does for TrueView.
+
+If CS2 itself refuses to load a demo ("Demo file is incompatible with this game version", reported for demos recorded
+before the July 2025 animation update), that happens before DemoTools2 can do anything.
 
 ## Legacy-model finishes
 

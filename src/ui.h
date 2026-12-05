@@ -52,7 +52,7 @@ void DrawIcon(ImDrawList* dl, int icon, ImVec2 center, float size, ImU32 col);
 // One sidebar entry: icon, label, a muted line under it; badge > 0 shows a small count on the right.
 bool NavItem(const char* id, int icon, const char* label, const char* sub, bool selected, int badge = 0, const ImVec4& badgeCol = ImVec4(0, 0, 0, 0));
 void PageHeader(const char* title, const char* sub, const char* tag = nullptr, const ImVec4& tagCol = ImVec4(0, 0, 0, 0));
-void Section(const char* title);   // bold title with a thin rule to the right edge
+void Section(const char* title, const char* tag = nullptr, const ImVec4& tagCol = ImVec4(0, 0, 0, 0));   // bold title with a thin rule to the right edge (and a small label after it)
 void Tag(const char* text, const ImVec4& col);   // small rounded label on the current line
 void StatTile(const char* value, const char* label, const ImVec4& col, float width);
 }  // namespace Ui

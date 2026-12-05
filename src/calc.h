@@ -64,6 +64,14 @@ void CmdCalc(const std::vector<std::string>& args);
 void CmdCam(const std::vector<std::string>& args);
 void CmdPreset(const std::vector<std::string>& args);
 
+// For the auto cinematic (cine.cpp), which reads players but doesn't use the calcs or this camera: every player's
+// pawn, whether alive, and the model's eye position and angles. Game thread.
+struct PlayerEye { uint64_t xuid = 0; void* pawn = nullptr; bool alive = false, eyeOk = false; View eye; };
+std::vector<PlayerEye> PlayerEyes();
+bool AnyFirstPersonView();   // some player has first-person arms (the spectator is in someone's eyes)
+// The recorder recording a POV: calc camera, campath and test camera don't take the view (any thread).
+void SetSuspended(bool on);
+
 // Presets: DemoTools2-presets\<name>.cfg next to the DLL (plain dt2_ commands).
 std::vector<std::string> PresetNames();
 bool SavePreset(const std::string& name);

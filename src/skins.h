@@ -34,6 +34,15 @@ struct Loadout {
 
 enum Side { Side_Both = 0, Side_T = 1, Side_CT = 2 };
 
+// Which team can buy a gun: 2 = T only, 3 = CT only, 0 = both.
+inline int WeaponTeam(uint16_t def) {
+    switch (def) {
+        case 4: case 30: case 7: case 13: case 39: case 11: case 17: case 29: return 2;   // Glock, Tec-9, AK, Galil, SG, G3SG1, MAC-10, Sawed-Off
+        case 32: case 61: case 3: case 10: case 16: case 60: case 8: case 38: case 34: case 27: return 3;   // P2000, USP-S, Five-SeveN, FAMAS, M4A4, M4A1-S, AUG, SCAR-20, MP9, MAG-7
+        default: return 0;
+    }
+}
+
 // The "both sides" loadout is the PlayerRules itself; t / ct override it item by item while the player is on that team.
 struct PlayerRules : Loadout {
     std::string name;                   // last name seen, for the menu only
@@ -65,6 +74,8 @@ struct Settings {
     bool anyModel = true;      // allow knife/glove models the demo never loaded (switches CS2 to local animation data)
     bool anyModelOldDemos = false;   // ...also in demos from ANY older CS2 version (CS2 crashes on most of those)
     int anyModelVersionsBack = 5;    // ...in demos at most this many CS2 versions older (each version is tried once, see README)
+    bool mixOldDemos = true;         // older demos: the demo's own animation data for its models, CS2's own only for the
+                                     // models DemoTools2 adds (any version; each version is tried once, see README)
 };
 
 namespace Skins {
@@ -80,6 +91,13 @@ extern std::vector<uint16_t> glovesInDemo;   // glove types some player in this 
 extern std::vector<std::string> agentsInDemo; // player models some player in this demo really has
 extern int demoCurrent;                      // 1: demo from this CS2 version, 0: older version, -1: unknown
 extern bool anyModelBlocked;                 // this demo can't use knife/glove models it doesn't have
+
+// Loadouts: named sets of skins (both sides, T side, CT side - like a player's), saved in DemoTools2-loadouts.cfg and
+// copied onto any player in any demo. The first start with loadouts makes two random ones.
+extern std::vector<PlayerRules> loadouts;   // name = the loadout's name
+void SaveLoadouts();
+void AssignLoadout(const PlayerRules& loadout, uint64_t xuid, const std::string& playerName);   // replaces their skins
+PlayerRules RandomLoadout(const std::string& name);
 
 bool IsKnife(uint16_t def);
 bool IsGloves(uint16_t def);

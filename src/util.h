@@ -7,7 +7,8 @@
 #include <string>
 #include <vector>
 
-#define DEMOTOOLS2_VERSION "2.2"
+#define DEMOTOOLS2_VERSION "2.3"
+#define DEMOTOOLS2_BUILD "20261204"   // part of the crash-step file's name (an earlier build of this version doesn't count)
 
 // ---- logging: DemoTools2.log next to the DLL, and the game console when tier0 exports Msg ----
 void LogInit(HMODULE self);
@@ -19,6 +20,10 @@ std::string DllFolder();   // with trailing backslash
 // Each risky step runs inside a Step. If the game crashes, a handler writes the step and the call stack to the log;
 // the first time a step runs it is also written to DemoTools2.step, so the next start knows which step crashed.
 void CrashGuardInstall();
+// Walks up to `frames` frames of a crashed thread's stack: is `address` (a return address) one of them?
+bool StackHas(const CONTEXT& ctx, uint64_t address, int frames = 24);
+// Called after a crash is written to the log (from the crash handler: keep it short, no locks).
+void OnCrash(void (*fn)(EXCEPTION_POINTERS*));
 bool CrashedLastTime(const char* step);      // this step was running when the previous session crashed
 const char* SetStep(const char* step);       // thread-local; returns the previous one
 struct Step {

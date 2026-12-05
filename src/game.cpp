@@ -1,6 +1,7 @@
 // Copyright (c) 2026 janglijoshi
 // Part of DemoTools2, released under the MIT License - see LICENSE.
 #include "game.h"
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -448,6 +449,464 @@ static uint8_t** g_ctxDemo = nullptr;
 static uint8_t** g_ctxGame = nullptr;
 static int g_ctxValueOff = 0;
 
+// ---- mixed animation data (older demos)
+// Right after that switch, each animation graph that is made gets its serialization context from one of two builders:
+//   networked: Net(ctx = [global], out, &resource, &dependencies, a5, a6)  - looks every resource up in the demo's
+//              AnimAssetData table (ctx + T: a hash map, entry count at +C) and skips the ones it doesn't have
+//   local:     Local(out, &resource, &dependencies, a5, a6)                - CS2's own data for the same resources
+// The global switch (UseLocalAnimData) sends EVERY graph to the local builder. In a demo from an older CS2 version
+// that crashes: the demo's own players are then read with data that no longer matches what was recorded. "Mixed"
+// keeps the demo's data for everything the demo has and uses CS2's own data only for a graph whose resources the
+// demo's table doesn't have - the knife, glove or agent model DemoTools2 gave someone. The call to the networked
+// builder is redirected to NetOrLocal, which decides per graph. A demo without the table (from before it existed) is
+// left alone: there no graph has demo data, models DemoTools2 adds included.
+using NetCtxFn = void* (*)(void* ctx, void* out, void** res, void* deps, void* a5, void* a6);
+using LocCtxFn = void* (*)(void* out, void** res, void* deps, void* a5, void* a6);
+using FindAssetFn = void* (*)(void* table, void* binding);
+using StateFn = int (*)(void*);
+static uint8_t* g_mixCall = nullptr;        // the "call Net" to redirect
+static NetCtxFn g_mixNet = nullptr;
+static LocCtxFn g_mixLocal = nullptr;
+static FindAssetFn g_mixFind = nullptr;
+static void*** g_mixCtxGlobal = nullptr;    // holds the networked context
+static void** g_mixStateGlobal = nullptr;   // object whose function (vtable + g_mixStateVf) must return 3 first
+static int g_mixStateVf = -1;
+static int g_mixTabOff = 0, g_mixCountOff = 0;
+static void** g_mixStore = nullptr;         // holds the demo's animation store (what the networked builder reads)
+static int g_mixStoreVf = -1, g_mixNameOff = -1;
+static int g_mixFirstOff = -1, g_mixListOff = -1;
+// Make(cache, binding, &data, &moreData) and the call to it inside the networked builder (see MakeOrEmpty)
+using MakeFn = void* (*)(void* cache, void* binding, void** data, void** more);
+static uint8_t* g_mixMakeCall = nullptr;
+static MakeFn g_mixMake = nullptr;
+static bool g_mixMakeHooked = false;
+alignas(16) static uint8_t g_mixEmpty[32] = {};     // {count 0, items null}: "no data" that the builder can read
+static thread_local void* t_mixMakeFailed = nullptr;   // the resource the demo had no data for, in this thread's build
+static std::atomic<int> g_mixMakeFails{0};
+// Apply(graph, ., ., state, ., data, size, &graphData): puts the demo's recorded animation state into a graph (with
+// state null it only resets the graph, as for an entity without recorded state)
+using ApplyFn = void* (*)(void* graph, uint64_t a2, uint64_t a3, void* state, uint64_t a5, void* a6, uint64_t a7, void* a8);
+static uint8_t* g_mixApplyCall = nullptr;
+static ApplyFn g_mixApply = nullptr;
+static int g_mixGraphField = 0, g_mixListInGraph = 0;
+// Graphs whose data DemoTools2 made with CS2's own data because the demo had none (an added model): the demo's recorded
+// state belongs to the model the demo had (another knife, recorded by an older CS2) and is not applied to them.
+static std::atomic<void*> g_mixOwnGraphs[64];
+static std::atomic<int> g_mixApplySkipped{0};
+static void MixMarkGraph(void* graph, bool own) {
+    if (!graph) return;
+    for (auto& slot : g_mixOwnGraphs)
+        if (slot.load() == graph) { if (!own) slot.store(nullptr); return; }
+    if (!own) return;
+    for (auto& slot : g_mixOwnGraphs) {
+        void* empty = nullptr;
+        if (slot.compare_exchange_strong(empty, graph)) return;
+    }
+    g_mixOwnGraphs[0].store(graph);   // full (unlikely): reuse a slot
+}
+static bool MixOwnGraph(void* graph) {
+    if (!graph) return false;
+    for (auto& slot : g_mixOwnGraphs)
+        if (slot.load(std::memory_order_relaxed) == graph) return true;
+    return false;
+}
+static void* ApplyOrSkip(void* graph, uint64_t a2, uint64_t a3, void* state, uint64_t a5, void* a6, uint64_t a7, void* a8) {
+    if (state && MixOwnGraph(graph)) {
+        if (g_mixApplySkipped.fetch_add(1) == 0) Log("mixed animation data: the demo's recorded animation state isn't applied to added models");
+        state = nullptr;
+    }
+    return g_mixApply(graph, a2, a3, state, a5, a6, a7, a8);
+}   // the graph data's resource (+X), the list's items (+P)
+static std::atomic<int> g_mixMissingLogged{0};
+static bool g_mixInstalled = false, g_mixInstallFailed = false;
+static std::atomic<bool> g_mixOn{false};
+static std::atomic<int> g_mixLocalCount{0}, g_mixDemoCount{0};
+
+static void FindAnimDataMix(uint8_t* p) {
+    // p: test al,al; mov rax,[demo]; jne; mov rax,[game]; movzx ecx,[rax+N]; test cl,cl; je local (p+0x18)
+    if (p[0x18] != 0x74) { Log("mixed animation data: switch code not as expected"); return; }
+    uint8_t* local = p + 0x1a + (int8_t)p[0x19];
+    uint8_t* net = nullptr;
+    if (p[0x1a] == 0x48 && p[0x1b] == 0x8B && p[0x1c] == 0x0D) g_mixCtxGlobal = (void***)(p + 0x21 + *(int32_t*)(p + 0x1d));
+    for (uint8_t* c = p + 0x1a; c + 5 <= local; ++c)
+        if (c[0] == 0xE8) { net = c; break; }
+    uint8_t* loc = nullptr;
+    for (uint8_t* c = local; c < local + 0x30; ++c)
+        if (c[0] == 0xE8) { loc = c; break; }
+    if (!net || !loc || !g_mixCtxGlobal) { Log("mixed animation data: builder calls not found"); return; }
+    uint8_t* netFn = net + 5 + *(int32_t*)(net + 1);
+    uint8_t* locFn = loc + 5 + *(int32_t*)(loc + 1);
+    // Net: ... add rcx, T ... call Inner
+    uint8_t* inner = nullptr;
+    for (uint8_t* c = netFn; c < netFn + 0x30; ++c) {
+        if (!g_mixTabOff && c[0] == 0x48 && c[1] == 0x81 && c[2] == 0xC1) g_mixTabOff = *(int32_t*)(c + 3);
+        if (g_mixTabOff && c[0] == 0xE8) { inner = c + 5 + *(int32_t*)(c + 1); break; }
+    }
+    if (!inner || g_mixTabOff <= 0 || g_mixTabOff > 0x100000) { Log("mixed animation data: networked builder not recognised"); return; }
+    // Inner: mov rcx,[rip+S]; mov rax,[rcx]; call [rax+V]; cmp eax,3   ...   mov rdx,[r13]; mov rcx,r14; call Find
+    for (uint8_t* c = inner; c < inner + 0x100; ++c)
+        if (c[0] == 0x48 && c[1] == 0x8B && c[2] == 0x0D && c[7] == 0x48 && c[8] == 0x8B && c[9] == 0x01 && c[10] == 0xFF && c[11] == 0x50 &&
+            c[13] == 0x83 && c[14] == 0xF8 && c[15] == 0x03) {
+            g_mixStateGlobal = (void**)(c + 7 + *(int32_t*)(c + 3));
+            g_mixStateVf = c[12];
+            break;
+        }
+    uint8_t* find = nullptr;
+    for (uint8_t* c = inner; c < inner + 0x300; ++c)
+        if (c[0] == 0x49 && c[1] == 0x8B && c[2] == 0x55 && c[3] == 0x00 && c[4] == 0x49 && c[5] == 0x8B && c[6] == 0xCE && c[7] == 0xE8) {
+            find = c + 12 + *(int32_t*)(c + 8);
+            break;
+        }
+    if (find)   // (only for the log: the entry count of the demo's table)
+        for (uint8_t* c = find; c < find + 0x100; ++c)
+            if (c[0] == 0x83 && c[1] == 0x7F && c[3] == 0x00 && c[4] == 0x0F && c[5] == 0x84) { g_mixCountOff = c[2]; break; }
+    if (!g_mixStateGlobal) { Log("mixed animation data: resource check not found"); return; }
+    // Then, for every resource, Inner makes its data with Make(cache, binding, &data, ...):
+    //   lea r9,[rbp-x]; mov rdx,rbx; lea r8,[rbp-y]; mov rcx,rsi; call Make
+    // Make reads the resource's name (binding + N -> name -> text), asks the demo's animation store for it
+    // (store = [global]; store->vtable[V](store, name), -1 = not there) and gives back nothing when it isn't - Inner
+    // then reads through that nothing and CS2 crashes (2.2.1 report: client.dll+0x35f393, address 0x8, after the
+    // first-person butterfly knife appeared in a demo 41 versions old). So "missing" is asked exactly that way.
+    uint8_t* make = nullptr;
+    for (uint8_t* c = inner; c < inner + 0x900; ++c)
+        if (c[0] == 0x4C && c[1] == 0x8D && c[2] == 0x4D && c[4] == 0x48 && c[5] == 0x8B && c[6] == 0xD3 && c[7] == 0x4C && c[8] == 0x8D &&
+            c[9] == 0x45 && c[11] == 0x48 && c[12] == 0x8B && c[13] == 0xCE && c[14] == 0xE8) {
+            make = c + 19 + *(int32_t*)(c + 15);
+            g_mixMakeCall = c + 14;
+            break;
+        }
+    if (!make) { Log("mixed animation data: the demo's animation store not found (no maker)"); return; }
+    for (uint8_t* c = make; c < make + 0x100; ++c) {
+        if (g_mixNameOff < 0 && c[0] == 0x48 && c[1] == 0x8B && c[2] == 0x43 && c[4] == 0x48 && c[5] == 0x85 && c[6] == 0xC0 && c[7] == 0x74 &&
+            c[9] == 0x48 && c[10] == 0x8B && c[11] == 0x00)
+            g_mixNameOff = c[3];
+        if (c[0] == 0x48 && c[1] == 0x8B && c[2] == 0x0D && c[7] == 0x48 && c[8] == 0x8B && c[9] == 0x01 && c[10] == 0x4C && c[11] == 0x8B &&
+            c[12] == 0x40) {
+            bool cmp = false;   // ... call r8; cmp eax,-1
+            for (uint8_t* d = c + 14; d < c + 0x40; ++d)
+                if (d[0] == 0x41 && d[1] == 0xFF && d[2] == 0xD0 && d[3] == 0x83 && d[4] == 0xF8 && d[5] == 0xFF) { cmp = true; break; }
+            if (cmp) { g_mixStore = (void**)(c + 7 + *(int32_t*)(c + 3)); g_mixStoreVf = c[13]; }
+            break;
+        }
+    }
+    if (!g_mixStore || g_mixNameOff < 0 || g_mixStoreVf < 0) { Log("mixed animation data: the demo's animation store not found"); return; }
+    // What Inner makes data for (the resources it gives Make) is NOT the graph and its dependencies but:
+    //   - one resource the graph's data points to:  mov rax,[res]; ...; mov rax,[rax]; ...; mov rax,[rax+X]
+    //   - every resource in the list in the last argument (a6: {count, items}):  mov rax,[rbp+0x78]; mov rdi,[rax+P]; movsxd rax,[rax]
+    // (2.2.2 checked the graph and its dependencies and missed the one the crash was about.)
+    for (uint8_t* c = inner; c < inner + 0x600 && g_mixFirstOff < 0; ++c)
+        if (c[0] == 0x48 && c[1] == 0x8B && c[2] == 0x07 && c[3] == 0x48 && c[4] == 0x85 && c[5] == 0xC0 && c[6] == 0x74 && c[8] == 0x48 &&
+            c[9] == 0x8B && c[10] == 0x00 && c[11] == 0xEB && c[14] == 0x8B && c[16] == 0x48 && c[17] == 0x8B && c[18] == 0x40)
+            g_mixFirstOff = c[19];
+    for (uint8_t* c = inner; c < inner + 0x600 && g_mixListOff < 0; ++c)
+        if (c[0] == 0x48 && c[1] == 0x8B && c[2] == 0x45 && c[3] == 0x78 && c[4] == 0x48 && c[5] == 0x8B && c[6] == 0x78 && c[8] == 0x48 &&
+            c[9] == 0x63 && c[10] == 0x00)
+            g_mixListOff = c[7];
+    if (g_mixFirstOff < 0 || g_mixListOff < 0) { Log("mixed animation data: the resources CS2 makes data for weren't recognised"); return; }
+    // The caller: mov rdi,[rbx+G]; add rdi,L (a6 = the graph + L) ... and later, after the data is made, the demo's
+    // recorded animation state is applied to the graph: mov rcx,[rbx+G]; ...; movzx r8d,word [rbx+..]; call Apply
+    for (uint8_t* c = net - 0x80; c < net; ++c)
+        if (c[0] == 0x48 && c[1] == 0x8B && c[2] == 0xBB && c[7] == 0x48 && c[8] == 0x81 && c[9] == 0xC7) {
+            g_mixGraphField = *(int32_t*)(c + 3);
+            g_mixListInGraph = *(int32_t*)(c + 10);
+        }
+    for (uint8_t* c = net; c < net + 0x300 && g_mixGraphField > 0 && !g_mixApplyCall; ++c)
+        if (c[0] == 0x48 && c[1] == 0x8B && c[2] == 0x8B && *(int32_t*)(c + 3) == g_mixGraphField)
+            for (uint8_t* e = c + 7; e < c + 0x40; ++e)
+                if (e[0] == 0x44 && e[1] == 0x0F && e[2] == 0xB7 && e[3] == 0x83 && e[8] == 0xE8) {
+                    g_mixApplyCall = e + 8;
+                    g_mixApply = (ApplyFn)(e + 13 + *(int32_t*)(e + 9));
+                    break;
+                }
+    if (!g_mixApplyCall || g_mixListInGraph <= 0) { Log("mixed animation data: where the demo's animation state is applied wasn't found"); return; }
+    g_mixCall = net;
+    g_mixNet = (NetCtxFn)netFn;
+    g_mixLocal = (LocCtxFn)locFn;
+    g_mixFind = (FindAssetFn)find;
+    const uint8_t* base = (const uint8_t*)GetModuleHandleA("client.dll");
+    Log("mixed animation data: found (call client.dll+0x%llx, store check +0x%x, name +0x%x)", (unsigned long long)(net - base),
+        (unsigned)g_mixStoreVf, (unsigned)g_mixNameOff);
+}
+
+// Would the networked builder find this resource in the demo's animation store?
+using StoreFindFn = int (*)(void* store, const char* name);
+static bool MixMissing(void* store, void* binding) {
+    if (!binding) return false;
+    void* name = *(void**)((uint8_t*)binding + g_mixNameOff);
+    const char* text = name ? *(const char**)name : nullptr;
+    if (!text) text = "";
+    return (*(StoreFindFn**)store)[g_mixStoreVf / 8](store, text) == -1;
+}
+
+// The networked builder's call to Make. When the demo's animation store has no entry for a resource, Make writes
+// nothing and the builder then reads through a null pointer (the 2.2.1 - 2.2.3 crash at client.dll+0x35f393, CS2 build
+// 14201). Here it gets an empty "no data" instead, and the build is marked so NetOrLocal can make that graph again with
+// CS2's own data. Without DemoTools2's models this never happens (the builder would crash), so nothing else changes.
+static const char* MixName(void* binding) {
+    void* name = binding ? *(void**)((uint8_t*)binding + g_mixNameOff) : nullptr;
+    const char* text = name ? *(const char**)name : nullptr;
+    return text ? text : "(no name)";
+}
+static void* MakeOrEmpty(void* cache, void* binding, void** data, void** more) {
+    void* r = g_mixMake(cache, binding, data, more);
+    if (data && !*data) {
+        *data = g_mixEmpty;
+        if (more) *more = g_mixEmpty;
+        if (!t_mixMakeFailed) t_mixMakeFailed = binding ? binding : (void*)g_mixEmpty;
+        if (g_mixMakeFails.fetch_add(1) < 12) Log("mixed animation data: the demo has no data for '%s'", MixName(binding));
+    }
+    return r;
+}
+
+static void* NetOrLocal(void* ctx, void* out, void** res, void* deps, void* a5, void* a6) {
+    if (g_mixOn.load(std::memory_order_relaxed) && ctx && res && *res && *(void**)*res) {
+        void* state = *g_mixStateGlobal;
+        void* store = *g_mixStore;
+        // the networked builder's own conditions (resources ready, this one loaded); otherwise it makes nothing anyway
+        if (store && state && (*(StateFn**)state)[g_mixStateVf / 8](state) == 3 && !((((uint8_t*)*res)[0x18] >> 1) & 1)) {
+            // exactly the resources the networked builder will make data for (see FindAnimDataMix)
+            void* first = *(void**)((uint8_t*)*(void**)*res + g_mixFirstOff);
+            bool miss = MixMissing(store, first);
+            void* why = miss ? first : nullptr;
+            if (!miss && a6) {
+                const int n = *(int*)a6;
+                void** list = *(void***)((uint8_t*)a6 + g_mixListOff);
+                if (n > 0 && n < 4096 && list)
+                    for (int i = 0; i < n && !miss; ++i)
+                        if (MixMissing(store, list[i])) { miss = true; why = list[i]; }
+            }
+            if (miss && g_mixMissingLogged.fetch_add(1) < 12) {
+                void* name = why ? *(void**)((uint8_t*)why + g_mixNameOff) : nullptr;
+                const char* text = name ? *(const char**)name : nullptr;
+                Log("mixed animation data: the demo has no data for '%s' - CS2's own data used for that graph", text ? text : "(no name)");
+            }
+            if (miss) {
+                g_mixLocalCount.fetch_add(1, std::memory_order_relaxed);
+                if (a6) MixMarkGraph((uint8_t*)a6 - g_mixListInGraph, true);
+                return g_mixLocal(out, res, deps, a5, a6);
+            }
+        }
+    }
+    t_mixMakeFailed = nullptr;
+    void* r = g_mixNet(ctx, out, res, deps, a5, a6);
+    if (t_mixMakeFailed) {
+        // the demo had no data for part of this graph: CS2's own data for all of it (what the networked build made is
+        // dropped - a little memory, once per such graph). Done even with mixing off: CS2 would have crashed here.
+        t_mixMakeFailed = nullptr;
+        g_mixLocalCount.fetch_add(1, std::memory_order_relaxed);
+        if (a6) MixMarkGraph((uint8_t*)a6 - g_mixListInGraph, true);
+        return g_mixLocal(out, res, deps, a5, a6);
+    }
+    if (a6) MixMarkGraph((uint8_t*)a6 - g_mixListInGraph, false);   // made with the demo's data (again): its state applies
+    if (g_mixOn.load(std::memory_order_relaxed)) g_mixDemoCount.fetch_add(1, std::memory_order_relaxed);
+    return r;
+}
+
+// call rel32 at `site` -> `target` (through a jump next to client.dll); `expect`: what it must call now
+static bool RedirectCall(uint8_t* site, void* expect, void* target) {
+    if (site[0] != 0xE8 || site + 5 + *(int32_t*)(site + 1) != (uint8_t*)expect) return false;
+    uint8_t* jump = AllocNear(site);
+    if (!jump) return false;
+    const uint8_t j[6] = {0xFF, 0x25, 0, 0, 0, 0};   // jmp [rip+0]; dq target
+    std::memcpy(jump, j, 6);
+    std::memcpy(jump + 6, &target, 8);
+    FlushInstructionCache(GetCurrentProcess(), jump, 14);
+    const int64_t rel = (int64_t)(jump - (site + 5));
+    if (rel < INT32_MIN || rel > INT32_MAX) return false;
+    const int32_t r = (int32_t)rel;
+    DWORD old;
+    if (!VirtualProtect(site + 1, 4, PAGE_EXECUTE_READWRITE, &old)) return false;
+    std::memcpy(site + 1, &r, 4);
+    VirtualProtect(site + 1, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), site, 5);
+    return true;
+}
+
+static bool InstallAnimDataMix() {
+    if (g_mixInstalled) return true;
+    if (g_mixInstallFailed || !g_mixCall) return false;
+    g_mixInstallFailed = true;
+    if (g_mixMakeCall) {
+        uint8_t* make = g_mixMakeCall + 5 + *(int32_t*)(g_mixMakeCall + 1);
+        g_mixMake = (MakeFn)make;
+        g_mixMakeHooked = RedirectCall(g_mixMakeCall, make, (void*)&MakeOrEmpty);
+    }
+    if (!g_mixMakeHooked) Log("mixed animation data: the call to Make couldn't be changed - added models may crash older demos");
+    if (!RedirectCall(g_mixApplyCall, (void*)g_mixApply, (void*)&ApplyOrSkip)) {
+        Log("mixed animation data: the demo's animation state couldn't be kept off added models - not used");
+        return false;
+    }
+    if (!RedirectCall(g_mixCall, (void*)g_mixNet, (void*)&NetOrLocal)) {
+        Log("mixed animation data: the builder call couldn't be changed - not used");
+        return false;
+    }
+    g_mixInstalled = true;
+    g_mixInstallFailed = false;
+    Log("mixed animation data: ready (missing demo data %s)", g_mixMakeHooked ? "caught" : "NOT caught");
+    return true;
+}
+
+// ---- forced aspect ratio (auto cinematic: a true 16:9 picture while the game runs 4:3)
+// The view set-up asks the engine for the screen's shape and builds the 3D view (projection and field of view) from it:
+//   mov rax,[rcx]; call [rax+V] (GetScreenAspectRatio(engine, w, h)); xor ecx,ecx; movaps xmm6,xmm0; ...
+//   comiss xmm6,xmm7; ja; (0: width / height) ... movss [rbx+aspect],xmm6
+// That call is changed to call [rip+slot] -> AspectHook: with an aspect set, CS2 draws a 16:9 view into the 4:3 frame
+// (squeezed), and the recorder's 4:3 -> 16:9 stretch makes it right again.
+static bool Patch(uint8_t* at, const uint8_t* bytes, size_t n);
+using AspectFn = float (*)(void* engine, uintptr_t w, uintptr_t h);
+static std::atomic<float> g_forcedAspect{0.f};
+static int g_aspectVf = -1;
+static bool g_aspectHooked = false;
+static float AspectHook(void* engine, uintptr_t w, uintptr_t h) {
+    const float f = g_forcedAspect.load(std::memory_order_relaxed);
+    if (f > 0.1f) return f;
+    return ((AspectFn)(*(void***)engine)[g_aspectVf / 8])(engine, w, h);
+}
+void InstallAspectHook() {
+    if (g_aspectHooked) return;
+    Text t = ClientText();
+    uint8_t* p = FindPattern(t, "48 8B 01 FF 90 ?? ?? ?? ?? 33 C9 0F 28 F0");
+    if (!p) { Log("16:9 cinematic: the screen-shape call wasn't found - cinematics in a 4:3 game stay 4:3"); return; }
+    bool tail = false, store = false;
+    for (uint8_t* q = p + 14; q < p + 0x260; ++q) {
+        if (q[0] == 0x0F && q[1] == 0x2F && q[2] == 0xF7 && q[3] == 0x77) tail = true;
+        if (q[0] == 0xF3 && q[1] == 0x0F && q[2] == 0x11 && q[3] == 0xB3) store = true;
+    }
+    if (!tail || !store) { Log("16:9 cinematic: the screen-shape code isn't as expected - not used"); return; }
+    uint8_t* site = p + 3;   // FF 90 disp32 -> FF 15 rel32 (both 6 bytes)
+    g_aspectVf = *(int32_t*)(site + 2);
+    if (g_aspectVf <= 0 || g_aspectVf > 0x2000) return;
+    uint8_t* slot = AllocNear(site);
+    if (!slot) return;
+    void* fn = (void*)&AspectHook;
+    std::memcpy(slot, &fn, 8);
+    const int64_t rel = (int64_t)(slot - (site + 6));
+    if (rel < INT32_MIN || rel > INT32_MAX) return;
+    uint8_t code[6] = {0xFF, 0x15};
+    const int32_t r = (int32_t)rel;
+    std::memcpy(code + 2, &r, 4);
+    if (!Patch(site, code, 6)) return;
+    g_aspectHooked = true;
+    Log("16:9 cinematic: screen shape found (engine function +0x%x)", (unsigned)g_aspectVf);
+}
+bool CanForceAspect() { return g_aspectHooked; }
+void SetForcedAspect(float aspect) {
+    if (g_forcedAspect.exchange(aspect) != aspect) Log(aspect > 0 ? "view drawn as %.3f:1 (16:9 cinematic)" : "view drawn in the game's own shape again", aspect);
+}
+
+// ---- world trace (auto cinematic: the camera sees walls and stays on the open side of them)
+// Built exactly like CS2's own script TraceLine does it (client.dll, the code behind "TraceLine: ..."):
+//   trace result: init(trace+0x30); a few fields; ctor(trace)
+//   filter: vtable, mask, the ignored entity's id and hierarchy, fixed flags
+//   ray: a line (zero extents, type 0)
+//   TraceShape(physics, &ray, &start, &end, &filter, &trace); fraction = trace + 0x7c(+0x30)
+// Pattern A is the set-up, B the call and the fraction read. Both are checked byte by byte before anything is used.
+using TrInitFn = void* (*)(void*);
+using TrIdFn = uint32_t (*)(void*);
+using TrHierFn = uint16_t (*)(void*);
+using TrShapeFn = bool (*)(void*, void*, const float*, const float*, void*, void*);
+static TrInitFn g_trInit = nullptr, g_trCtor = nullptr;
+static TrIdFn g_trEntId = nullptr;
+static TrHierFn g_trHier = nullptr;
+static TrShapeFn g_trShape = nullptr;
+static void** g_trPhysics = nullptr;
+static void* g_trFilterVt = nullptr;
+static int g_trFracOff = 0;
+static bool g_trTried = false, g_trOff = false, g_trFirst = true;
+static uint8_t* RelCall(uint8_t* ins) { return ins[0] == 0xE8 ? ins + 5 + *(int32_t*)(ins + 1) : nullptr; }
+static bool InText(const Text& t, const void* p) { return p >= t.start && p < t.start + t.size; }
+static void FindTrace() {
+    g_trTried = true;
+    if (CrashedLastTime("trace")) { g_trOff = true; Log("wall detection: off this session (CS2 crashed in the first trace last time)"); return; }
+    const Text t = ClientText();
+    uint8_t* a = FindPattern(t, "48 8D 4D 00 E8 ?? ?? ?? ?? BF FF FF FF FF 4C 89 6D 20 48 8D 4D D0 89 7D 3C 4C 89 6D 28 4C 89 6D 30 C7 45 44 00 00 00 07 "
+                                "44 89 6D 38 44 89 6D 40 48 C7 85 80 00 00 00 FF FF FF FF E8 ?? ?? ?? ?? 0F B6 45 B9 0F 57 C0 4C 8B 35 ?? ?? ?? ?? "
+                                "24 C9 0C 49 66 0F 7F 45 90 88 45 B9 48 8B CB 48 8D 05 ?? ?? ?? ?? 89 7D A4 48 89 45 80 89 7D AC C7 45 B2 00 00 FF FF "
+                                "66 C7 45 B6 00 0F 44 88 6D C0 C6 45 B8 04 4C 89 65 88 E8 ?? ?? ?? ?? 48 8B CB 89 45 A0 E8 ?? ?? ?? ?? 66 89 45 B0");
+    uint8_t* b = a ? FindPattern(t, "48 8D 45 D0 48 89 44 24 28 48 8D 45 80 0F 2F CE 48 89 44 24 20 0F 97 85 B8 00 00 00 E8 ?? ?? ?? ?? "
+                                    "48 8B 3D ?? ?? ?? ?? 48 8D 4C 24 30 F3 0F 10 4D 7C") : nullptr;
+    if (!a || !b || b < a || b - a > 0x400) { Log("wall detection: CS2's trace wasn't found - the cinematic keeps to the player's own path"); return; }
+    g_trInit = (TrInitFn)RelCall(a + 4);
+    g_trCtor = (TrInitFn)RelCall(a + 0x3B);
+    g_trPhysics = (void**)(a + 0x47 + 7 + *(int32_t*)(a + 0x4A));
+    g_trFilterVt = a + 0x5D + 7 + *(int32_t*)(a + 0x60);
+    g_trEntId = (TrIdFn)RelCall(a + 0x87);
+    g_trHier = (TrHierFn)RelCall(a + 0x92);
+    g_trShape = (TrShapeFn)RelCall(b + 0x1C);
+    g_trFracOff = (int8_t)b[0x31] - (int8_t)b[3];   // [rbp+0x7c] read, trace at [rbp-0x30]
+    const bool ok = InText(t, (void*)g_trInit) && InText(t, (void*)g_trCtor) && InText(t, (void*)g_trEntId) && InText(t, (void*)g_trHier) &&
+                    InText(t, (void*)g_trShape) && Readable(g_trPhysics, 8) && Readable(g_trFilterVt, 8) && g_trFracOff == 0xAC;
+    if (!ok) { g_trShape = nullptr; Log("wall detection: CS2's trace isn't as expected - not used"); return; }
+    Log("wall detection: CS2's trace found (+0x%llx)", (unsigned long long)((uint8_t*)g_trShape - t.base));
+}
+bool CanTrace() {
+    if (!g_trTried) FindTrace();
+    return g_trShape && !g_trOff;
+}
+bool TraceLine(const float start[3], const float end[3], void* ignore, float& fraction) {
+    fraction = 1.f;
+    if (!CanTrace()) return false;
+    void* physics = *g_trPhysics;
+    if (!physics || !Readable(physics, 8)) return false;
+    alignas(16) uint8_t trace[0x200] = {}, filter[0x80] = {}, ray[0x60] = {};
+    alignas(16) float s[4] = {start[0], start[1], start[2], 0.f}, e[4] = {end[0], end[1], end[2], 0.f};
+    Step step("cinematic: wall trace");
+    if (g_trFirst) FirstRunBegin("trace");
+    uint8_t* r = trace + 0x30;
+    g_trInit(r);
+    *(uint64_t*)(r + 0x20) = 0;
+    *(int32_t*)(r + 0x3C) = -1;
+    *(uint64_t*)(r + 0x28) = 0;
+    *(uint64_t*)(r + 0x30) = 0;
+    *(uint32_t*)(r + 0x44) = 0x07000000;
+    *(uint32_t*)(r + 0x38) = 0;
+    *(uint32_t*)(r + 0x40) = 0;
+    *(int64_t*)(r + 0x80) = -1;
+    g_trCtor(trace);
+    *(void**)(filter + 0x00) = g_trFilterVt;
+    *(uint64_t*)(filter + 0x08) = 0x80001;   // the script trace's default mask (solid world)
+    *(uint32_t*)(filter + 0x20) = g_trEntId(ignore);
+    *(int32_t*)(filter + 0x24) = -1;
+    *(int32_t*)(filter + 0x28) = -1;
+    *(int32_t*)(filter + 0x2C) = -1;
+    *(uint16_t*)(filter + 0x30) = g_trHier(ignore);
+    *(uint32_t*)(filter + 0x32) = 0xFFFF0000;
+    *(uint16_t*)(filter + 0x36) = 0x0F00;
+    filter[0x38] = 4;
+    filter[0x39] = 0x49;
+    filter[0x40] = 0;
+    ray[0x28] = 0;   // a line
+    g_trShape(physics, ray, s, e, filter, trace);
+    if (g_trFirst) { g_trFirst = false; FirstRunEnd("trace"); }
+    const float f = *(float*)(trace + g_trFracOff);
+    if (!(f >= 0.f && f <= 1.f)) return false;
+    fraction = f;
+    return true;
+}
+
+// Installed once at start (the call is changed while nothing is playing; it passes straight through until used).
+void PrepareAnimDataMix() { InstallAnimDataMix(); }
+bool CanMixAnimData() { return g_mixInstalled; }
+bool UseMixedAnimData(bool on) {
+    if (on && !g_mixInstalled) return false;
+    if (!on) for (auto& slot : g_mixOwnGraphs) slot.store(nullptr);
+    if (g_mixOn.exchange(on) != on) Log("mixed animation data: %s", on ? "on (models the demo doesn't have use CS2's own data)" : "off");
+    return true;
+}
+bool MixedAnimData() { return g_mixOn; }
+int DemoAnimAssets() {
+    if (!g_mixCtxGlobal || !g_mixTabOff || !g_mixCountOff) return -1;
+    void** ctx = *g_mixCtxGlobal;
+    if (!Readable(ctx, 8)) return -1;
+    uint8_t* tab = (uint8_t*)ctx + g_mixTabOff;
+    return Readable(tab + g_mixCountOff, 4) ? *(int*)(tab + g_mixCountOff) : -1;
+}
+void MixedAnimCounts(int& own, int& demo) { own = g_mixLocalCount; demo = g_mixDemoCount; }
+bool CrashInAnimDataMix(const CONTEXT& ctx) {
+    return g_mixInstalled && (StackHas(ctx, (uint64_t)(g_mixCall + 5)) || StackHas(ctx, (uint64_t)(g_mixApplyCall + 5)) ||
+                              (g_mixMakeCall && StackHas(ctx, (uint64_t)(g_mixMakeCall + 5))));
+}
+
 static void FindAnimContextSettings(const Text& t) {
     uint8_t* p = FindPattern(t, "84 C0 48 8B 05 ?? ?? ?? ?? 75 ?? 48 8B 05 ?? ?? ?? ?? 0F B6 48 ?? 84 C9 74");
     if (!p) { Log("animation-data switch not found: knives/gloves outside the demo stay off"); return; }
@@ -455,6 +914,7 @@ static void FindAnimContextSettings(const Text& t) {
     g_ctxGame = (uint8_t**)(p + 18 + *(int32_t*)(p + 14));
     g_ctxValueOff = p[21];
     Log("animation-data switch found (value at +0x%x)", g_ctxValueOff);
+    FindAnimDataMix(p);
 }
 
 static uint8_t g_ctxOrig[2] = {};

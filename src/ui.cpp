@@ -472,14 +472,21 @@ void PageHeader(const char* title, const char* sub, const char* tag, const ImVec
     ImGui::Dummy(ImVec2(0, S(4.f)));
 }
 
-void Section(const char* title) {
+void Section(const char* title, const char* tag, const ImVec4& tagCol) {
     ImGui::Dummy(ImVec2(0, S(8.f)));
     ImGui::PushFont(bold, 0.f);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const ImVec2 ts = ImGui::CalcTextSize(title);
     ImGui::TextUnformatted(title);
     ImGui::PopFont();
-    const float x0 = p.x + ts.x + S(10.f), x1 = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+    float x0 = p.x + ts.x + S(10.f);
+    if (tag) {   // a small label after the title (e.g. "Beta"), centred on the title's line
+        ImGui::SameLine(0, S(8.f));
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - (ImGui::GetFrameHeight() - ts.y) * 0.5f);
+        Tag(tag, tagCol);
+        x0 = ImGui::GetItemRectMax().x + S(10.f);
+    }
+    const float x1 = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
     if (x1 > x0 + S(8.f)) ImGui::GetWindowDrawList()->AddLine(ImVec2(x0, p.y + ts.y * 0.55f), ImVec2(x1, p.y + ts.y * 0.55f), Col(kMuted, 0.22f), 1.f);
     ImGui::Dummy(ImVec2(0, S(1.f)));
 }

@@ -2,6 +2,7 @@
 // Part of DemoTools2, released under the MIT License - see LICENSE.
 // Calcs and the DemoTools2 camera. See calc.h and README ("Camera and calcs").
 #include "calc.h"
+#include "cine.h"
 #include "campath.h"
 #include "pov.h"
 #include "record.h"
@@ -9,6 +10,8 @@
 #include "game.h"
 #include "util.h"
 #include <algorithm>
+#include <atomic>
+#include <random>
 #include <cmath>
 #include <cstdlib>
 #include <deque>
@@ -22,6 +25,7 @@ namespace Calc {
 
 std::mutex lock;
 CamState cam;
+static std::atomic<bool> g_suspended{false};   // the recorder is recording a POV: no calc camera / campath / test camera
 static bool g_quiet = false;   // the window's live sliders redefine calcs every frame they move: no console output then
 void SetQuiet(bool q) { g_quiet = q; }
 
@@ -163,8 +167,13 @@ static bool IsPawn(void* e) {
 static bool EyeView(void* e, View& v) {
     if (!EntityView(e, v)) return false;
     if (IsPawn(e)) {
+        // the eyes above the feet: 64 standing, 46 crouched; anything else read from the demo isn't trusted
         float z = Get<float>(e, F.viewOffset + F.viewOffsetZ);
-        if (!(z > 1.f && z < 128.f)) z = 64.f;
+        if (!(z >= 40.f && z <= 70.f)) {
+            static int told = 0;
+            if (told++ < 3) Log("eye height: the demo gives %.1f units for a player's view offset - using 64", z);
+            z = 64.f;
+        }
         v.pos.z += z;
         Vec3 a = Get<Vec3>(e, F.eyeAngles);
         if (std::isfinite(a.x) && std::isfinite(a.y)) v.ang = {a.x, a.y, 0.f};
@@ -844,6 +853,21 @@ static void KeepThirdPerson(bool want) {
     }
 }
 
+std::vector<PlayerEye> PlayerEyes() {
+    std::vector<PlayerEye> out;
+    for (const PlayerRef& p : Players()) {
+        if (!p.pawn || !p.xuid) continue;
+        PlayerEye e;
+        e.xuid = p.xuid;
+        e.pawn = p.pawn;
+        e.alive = Get<int32_t>(p.pawn, F.health) > 0 && Get<uint8_t>(p.pawn, F.lifeState) == 0;
+        e.eyeOk = EyeView(p.pawn, e.eye);
+        out.push_back(e);
+    }
+    return out;
+}
+bool AnyFirstPersonView() { return AnyFirstPerson(); }
+void SetSuspended(bool on) { g_suspended = on; }
 uint64_t ObservedXuid() {
     std::lock_guard<std::mutex> g(lock);
     for (const PlayerRef& p : Players())
@@ -984,6 +1008,7 @@ static std::vector<Preview> g_preview;
 static bool g_wantOverride = false;
 static View g_out;
 static float g_outFov = 0;
+static bool g_cineView = false;   // the auto cinematic (cine.cpp) has the view this frame: none of the below runs
 static std::string g_lastSource;
 static bool g_blending = false;
 static View g_blendFrom;
@@ -995,10 +1020,15 @@ static float SmoothStep(float x) { x = std::clamp(x, 0.f, 1.f); return x * x * (
 
 // Runs once per frame while a demo plays (from the view hook): evaluates every calc, prepares the camera.
 static float ViewValueInner();
+
 // The view hook: CS2 has worked out the camera for this frame by now (what our hook reads from the view set-up).
 static float ViewValue() {
     Pov::OnViewSetup();
-    const float v = ViewValueInner();
+    // The recorder's auto cinematic first: when it flies, it has the view and nothing else runs (no calcs, campath or
+    // DemoTools2 camera that could hold the view after it).
+    g_cineView = Cine::ViewValue();
+    if (g_cineView) Campath::AfterFrame(false);
+    const float v = g_cineView ? 1.f : ViewValueInner();
     Pov::OnViewDone();
     Record::OnFrame();
     return v;
@@ -1022,8 +1052,19 @@ static float ViewValueInner() {
     g_preview.swap(pv);
 
     cam.active = false;
+    // While the recorder records a POV, nothing here may take the view (a camera left on, or one holding its last
+    // position, would freeze the POV): the calcs are still worked out for the window, nothing more.
+    if (g_suspended) {
+        cam.status = "paused - the recorder is recording a POV";
+        KeepThirdPerson(false);
+        Campath::AfterFrame(false);
+        FirstRunEnd("camera");
+        return Game::OriginalDemoViewOverrideValue();
+    }
+    const bool cineOn = false;   // (the auto cinematic is cine.cpp: it runs before all this and instead of it)
     // A campath that is playing (or previewing) has the camera; the calc camera waits.
-    {
+    if (cineOn) g_campathOn = false;
+    else {
         float aim[3];
         bool haveAim = false;
         uint64_t aimXuid = 0;
@@ -1044,7 +1085,7 @@ static float ViewValueInner() {
                     break;
                 }
         float cp[3], ca[3], cf = 90.f;
-        g_campathOn = Campath::Evaluate(Game::CurTime(), haveAim ? aim : nullptr, cp, ca, cf);
+        g_campathOn = Campath::Evaluate(Game::CurTime(), haveAim ? aim : nullptr, cp, ca, cf) && !cineOn;
         if (g_campathOn) {
             g_out.pos = {cp[0], cp[1], cp[2]};
             g_out.ang = {ca[0], ca[1], ca[2]};
@@ -1054,7 +1095,7 @@ static float ViewValueInner() {
     }
     uint32_t povPawn = 0;
     bool povCam = false;
-    if (!g_campathOn && Pov::CameraPawn(povPawn))
+    if (!g_campathOn && !cineOn && Pov::CameraPawn(povPawn))
         if (void* pawn = Game::FromHandleExact(povPawn)) {
             View v;
             if (EyeView(pawn, v)) {
@@ -1064,7 +1105,9 @@ static float ViewValueInner() {
                 povCam = true;
             }
         }
-    if (g_campathOn) {
+    if (cineOn) {
+        cam.status = "the recorder's auto cinematic has the camera";
+    } else if (g_campathOn) {
         cam.status = "the campath has the camera (Cinematics tab)";
     } else if (povCam) {
         cam.status = "POV test 2 has the camera";
@@ -1119,17 +1162,18 @@ static float ViewValueInner() {
         g_hadOutput = false;
         g_blending = false;
     }
-    if (!g_campathOn) {
+    if (!g_campathOn && !cineOn) {
         if (cam.hideViewmodel) SetViewmodel(!cam.active);
         else SetViewmodel(true);
     }
-    KeepThirdPerson(!g_campathOn && cam.enabled && cam.thirdPerson && cam.active);
+    KeepThirdPerson(!g_campathOn && !cineOn && cam.enabled && cam.thirdPerson && cam.active);
     Campath::AfterFrame(g_campathOn);
     FirstRunEnd("camera");
     return g_wantOverride ? 1.f : Game::OriginalDemoViewOverrideValue();
 }
 
 static void ViewApply(void* setup) {
+    if (g_cineView) { Cine::ViewApply(setup); return; }
     if (!g_wantOverride) { Game::OriginalCalcDemoViewOverride(setup); return; }
     uint8_t* s = (uint8_t*)setup;
     if (!Readable(s + Game::viewOriginOff, 0x18 + 12)) return;

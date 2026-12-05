@@ -4,6 +4,7 @@
 #include "extras.gen.h"
 #include "catalog.gen.h"
 #include "game.h"
+#include "images.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -16,6 +17,7 @@
 #include <functional>
 #include <sstream>
 #include <unordered_map>
+#include <random>
 #include <unordered_set>
 
 namespace Skins {
@@ -99,18 +101,66 @@ static void WriteSkin(std::ofstream& f, const char* kind, uint16_t def, const Gu
     f << "\n";
 }
 
-// Demo versions where CS2's own animation data worked / crashed (learned, saved in DemoTools2.cfg).
-static std::set<int> g_animOk, g_animBad;
+// One item line of a player or loadout ("gun 7 paint=...", "t.knife ...", "ct.agent ..."). false: not an item line.
+static bool ReadItemLine(PlayerRules& rules, std::string word, std::istringstream& in) {
+    if (!(word.rfind("t.", 0) == 0 || word.rfind("ct.", 0) == 0 || word == "gun" || word == "knife" || word == "gloves" || word == "agent"))
+        return false;
+    PlayerRules* cur = &rules;
+    // "t.gun ...", "ct.knife ...": that side only; no prefix: both sides
+    Loadout* L = cur;
+    if (word.rfind("t.", 0) == 0) { L = &cur->t; word = word.substr(2); }
+    else if (word.rfind("ct.", 0) == 0) { L = &cur->ct; word = word.substr(3); }
+    if (word == "agent") {
+        std::string path;
+        in >> path;
+        if (path.rfind("agents/models/", 0) != 0) return true;
+        // Agents are per side. An agent saved for both sides (1.7 - 1.8.3) moves to the side it belongs to.
+        if (L == cur) {
+            const int team = AgentTeam(path);
+            L = team == 2 ? &cur->t : team == 3 ? &cur->ct : nullptr;
+            if (!L || !L->agent.empty()) return true;
+        }
+        L->agent = path;
+        return true;
+    }
+    if (word != "gun" && word != "knife" && word != "gloves") return true;
+    int def = 0;
+    in >> def;
+    GunSkin g = ParseSkin(in);
+    if (def <= 0) return true;
+    if (word == "gloves") L->gloves = {(uint16_t)def, g};
+    else if (word == "knife" || IsKnife((uint16_t)def)) L->knife = {(uint16_t)def, g};   // 1.0 stored knives as guns
+    else if (g.paint > 0 || g.charm || g.stickers[0] || g.stickers[1] || g.stickers[2] || g.stickers[3] || g.stickers[4])
+        L->guns[(uint16_t)def] = g;
+    return true;
+}
+
+static void WriteRules(std::ofstream& f, const PlayerRules& pr) {
+    for (int side = Side_Both; side <= Side_CT; ++side) {
+        const Loadout& L = const_cast<PlayerRules&>(pr).For(side);
+        const std::string pre = side == Side_T ? "t." : side == Side_CT ? "ct." : "";
+        for (auto& [def, g] : L.guns) WriteSkin(f, (pre + "gun").c_str(), def, g);
+        if (L.knife.def) WriteSkin(f, (pre + "knife").c_str(), L.knife.def, L.knife.skin);
+        if (L.gloves.def) WriteSkin(f, (pre + "gloves").c_str(), L.gloves.def, L.gloves.skin);
+        if (!L.agent.empty() && side != Side_Both) f << pre << "agent " << L.agent << "\n";
+    }
+}
+
+// Demo versions where CS2's own animation data worked / crashed (learned, saved in DemoTools2.cfg): for every model
+// (the global switch: anim_*) and only for the models DemoTools2 adds (mixed: mixed_*).
+static std::set<int> g_animOk, g_animBad, g_mixOk, g_mixBad;
 static std::string AnimTestPath() { return DllFolder() + "DemoTools2-animtest.txt"; }
 
+static void LoadLoadouts();
 void Load() {
+    int mixMethod = 0;   // 5: mixed_* versions were learned with 2.2.5; older ones don't count
     std::ifstream f(ConfigPath());
     if (!f) {
         // Coming from DemoSkins: take over its settings once (DemoTools2.cfg is written on the next change).
         f.open(DllFolder() + "DemoSkins.cfg");
         if (f) Log("no DemoTools2.cfg yet - using DemoSkins.cfg from the same folder");
     }
-    if (!f) { Log("no DemoTools2.cfg yet, starting empty"); return; }
+    if (!f) { Log("no DemoTools2.cfg yet, starting empty"); LoadLoadouts(); return; }
     std::string line;
     PlayerRules* cur = nullptr;
     while (std::getline(f, line)) {
@@ -127,34 +177,7 @@ void Load() {
             if (!name.empty() && name[0] == ' ') name.erase(0, 1);
             cur = xuid ? &rules[xuid] : nullptr;
             if (cur) cur->name = name;
-        } else if (cur && (word.rfind("t.", 0) == 0 || word.rfind("ct.", 0) == 0 || word == "gun" || word == "knife" || word == "gloves" ||
-                           word == "agent")) {
-            // "t.gun ...", "ct.knife ...": that side only; no prefix: both sides
-            Loadout* L = cur;
-            if (word.rfind("t.", 0) == 0) { L = &cur->t; word = word.substr(2); }
-            else if (word.rfind("ct.", 0) == 0) { L = &cur->ct; word = word.substr(3); }
-            if (word == "agent") {
-                std::string path;
-                in >> path;
-                if (path.rfind("agents/models/", 0) != 0) continue;
-                // Agents are per side. An agent saved for both sides (1.7 - 1.8.3) moves to the side it belongs to.
-                if (L == cur) {
-                    const int team = AgentTeam(path);
-                    L = team == 2 ? &cur->t : team == 3 ? &cur->ct : nullptr;
-                    if (!L || !L->agent.empty()) continue;
-                }
-                L->agent = path;
-                continue;
-            }
-            if (word != "gun" && word != "knife" && word != "gloves") continue;
-            int def = 0;
-            in >> def;
-            GunSkin g = ParseSkin(in);
-            if (def <= 0) continue;
-            if (word == "gloves") L->gloves = {(uint16_t)def, g};
-            else if (word == "knife" || IsKnife((uint16_t)def)) L->knife = {(uint16_t)def, g};   // 1.0 stored knives as guns
-            else if (g.paint > 0 || g.charm || g.stickers[0] || g.stickers[1] || g.stickers[2] || g.stickers[3] || g.stickers[4])
-                L->guns[(uint16_t)def] = g;
+        } else if (cur && ReadItemLine(*cur, word, in)) {
         } else {
             auto eq = line.find('=');
             if (eq == std::string::npos) continue;
@@ -168,10 +191,14 @@ void Load() {
             else if (k == "any_model") settings.anyModel = n != 0;
             else if (k == "any_model_old_demos") settings.anyModelOldDemos = n != 0;
             else if (k == "any_model_versions_back") settings.anyModelVersionsBack = n;
-            else if (k == "anim_ok_versions" || k == "anim_bad_versions") {
+            else if (k == "old_demos_mixed") settings.mixOldDemos = n != 0;
+            else if (k == "item_pictures") Images::enabled = n != 0;
+            else if (k == "mixed_method") mixMethod = n;
+            else if (k == "anim_ok_versions" || k == "anim_bad_versions" || k == "mixed_ok_versions" || k == "mixed_bad_versions") {
+                std::set<int>& into = k == "anim_ok_versions" ? g_animOk : k == "anim_bad_versions" ? g_animBad : k == "mixed_ok_versions" ? g_mixOk : g_mixBad;
                 std::stringstream vs(line.substr(eq + 1));
                 std::string v;
-                while (std::getline(vs, v, ',')) if (int x = std::atoi(v.c_str())) (k == "anim_ok_versions" ? g_animOk : g_animBad).insert(x);
+                while (std::getline(vs, v, ',')) if (int x = std::atoi(v.c_str())) into.insert(x);
             }
             else if (k == "index.client_frame_stage_notify") Game::I.clientFrameStageNotify = n;
             else if (k == "index.engine_is_playing_demo") Game::I.engineIsPlayingDemo = n;
@@ -182,21 +209,44 @@ void Load() {
         }
     }
     Log("loaded %u player(s) from DemoTools2.cfg", (unsigned)rules.size());
+    LoadLoadouts();
+    if (mixMethod != 5 && (!g_mixOk.empty() || !g_mixBad.empty())) {
+        Log("older demos: %u demo version(s) learned by an earlier DemoTools2 are tried again (2.2.5 handles added models differently)",
+            (unsigned)(g_mixOk.size() + g_mixBad.size()));
+        g_mixOk.clear();
+        g_mixBad.clear();
+    }
 
     // A test of CS2's animation data in an older demo was running when the game last closed: it crashed (or was
     // closed within 30 s). Don't do it again for that demo version.
-    {
+    {   // "<version>": the global switch was being tried; "mixed <version>": mixed animation data was
         std::ifstream t(AnimTestPath());
+        std::string first;
         int v = 0;
-        if (t && (t >> v) && v > 0) {
-            g_animBad.insert(v);
-            g_animOk.erase(v);
-            Log("last time CS2 closed or crashed within 30 s of using its own animation data in a demo of version %d: "
-                "knife/glove models outside the demo stay off for that version (anim_bad_versions in DemoTools2.cfg)", v);
-            t.close();
-            DeleteFileA(AnimTestPath().c_str());
-            Save();
+        bool mixed = false;
+        if (t && (t >> first)) {
+            mixed = first == "mixed";
+            if (mixed) {
+                int method = 0;
+                t >> v >> method;
+                if (method != 5) { Log("older demos: a crash note from an earlier DemoTools2 (demo version %d) - tried again", v); v = 0; }
+            } else v = std::atoi(first.c_str());
         }
+        if (v > 0) {
+            if (mixed) {
+                g_mixBad.insert(v);
+                g_mixOk.erase(v);
+                Log("last time CS2 closed or crashed within 30 s of adding models to a demo of version %d (mixed animation data): "
+                    "that isn't done again for that version (mixed_bad_versions in DemoTools2.cfg)", v);
+            } else {
+                g_animBad.insert(v);
+                g_animOk.erase(v);
+                Log("last time CS2 closed or crashed within 30 s of using its own animation data in a demo of version %d: "
+                    "knife/glove models outside the demo stay off for that version (anim_bad_versions in DemoTools2.cfg)", v);
+            }
+        }
+        if (t.is_open()) { t.close(); DeleteFileA(AnimTestPath().c_str()); }
+        if (v > 0) Save();
     }
 }
 
@@ -237,6 +287,11 @@ void Save() {
     auto list = [](const std::set<int>& v) { std::string o; for (int x : v) o += (o.empty() ? "" : ",") + std::to_string(x); return o; };
     f << "anim_ok_versions=" << list(g_animOk) << "   # demo versions where that worked (learned)\n";
     f << "anim_bad_versions=" << list(g_animBad) << "   # demo versions where CS2 crashed or closed right after it (learned)\n";
+    f << "old_demos_mixed=" << (settings.mixOldDemos ? 1 : 0) << "     # 1 = older demos: CS2's own animation data only for the models DemoTools2 adds (see README)\n";
+    f << "mixed_method=5\n";
+    f << "mixed_ok_versions=" << list(g_mixOk) << "   # demo versions where that worked (learned)\n";
+    f << "mixed_bad_versions=" << list(g_mixBad) << "   # demo versions where CS2 crashed or closed right after it (learned)\n";
+    f << "item_pictures=" << (Images::enabled ? 1 : 0) << "    # 1 = pictures of items in the window (downloaded once from Steam's image servers)\n";
     f << "refresh=" << settings.refresh << "       # 1 = refresh in place, 2 = jump the demo back one tick, 3 = both\n\n";
     f << "# Advanced: function indexes inside CS2. Only change these if a CS2 update breaks DemoTools2 and you know the new values.\n";
     f << "index.client_frame_stage_notify=" << Game::I.clientFrameStageNotify << "\n";
@@ -251,16 +306,117 @@ void Save() {
     for (auto& [xuid, pr] : rules) {
         if (pr.Empty()) continue;
         f << "player " << xuid << " " << pr.name << "\n";
-        for (int side = Side_Both; side <= Side_CT; ++side) {
-            const Loadout& L = pr.For(side);
-            const std::string pre = side == Side_T ? "t." : side == Side_CT ? "ct." : "";
-            for (auto& [def, g] : L.guns) WriteSkin(f, (pre + "gun").c_str(), def, g);
-            if (L.knife.def) WriteSkin(f, (pre + "knife").c_str(), L.knife.def, L.knife.skin);
-            if (L.gloves.def) WriteSkin(f, (pre + "gloves").c_str(), L.gloves.def, L.gloves.skin);
-            if (!L.agent.empty() && side != Side_Both) f << pre << "agent " << L.agent << "\n";
-        }
+        WriteRules(f, pr);
         f << "\n";
     }
+}
+
+// ------------------------------------------------------------------ loadouts
+std::vector<PlayerRules> loadouts;
+static std::string LoadoutsPath() { return DllFolder() + "DemoTools2-loadouts.cfg"; }
+
+void SaveLoadouts() {
+    std::ofstream f(LoadoutsPath(), std::ios::trunc);
+    if (!f) { Log("ERROR: cannot write %s", LoadoutsPath().c_str()); return; }
+    f << "# DemoTools2 loadouts. The menu writes this file.\n"
+         "# loadout <name>, then the same item lines as a player in DemoTools2.cfg (gun / knife / gloves, t. and ct. for one side)\n";
+    for (auto& lo : loadouts) {
+        f << "loadout " << lo.name << "\n";
+        WriteRules(f, lo);
+        f << "\n";
+    }
+}
+
+void AssignLoadout(const PlayerRules& loadout, uint64_t xuid, const std::string& playerName) {
+    if (!xuid) return;
+    PlayerRules& pr = rules[xuid];
+    const std::string name = !playerName.empty() ? playerName : pr.name;
+    static_cast<Loadout&>(pr) = static_cast<const Loadout&>(loadout);
+    pr.t = loadout.t;
+    pr.ct = loadout.ct;
+    pr.name = name;
+    Log("loadout '%s' given to %s (%llu)", loadout.name.c_str(), name.c_str(), (unsigned long long)xuid);
+}
+
+// A random but good-looking set: a finish for every gun (each side's own guns on that side, the shared ones on both),
+// a knife and gloves with a finish, an agent per side.
+PlayerRules RandomLoadout(const std::string& name) {
+    static std::mt19937 rng((uint32_t)(GetTickCount64() * 2654435761ull) ^ (uint32_t)GetCurrentProcessId());
+    auto pickSkin = [&](uint16_t def, GunSkin& g) -> bool {
+        std::vector<const CatSkin*> good, any;
+        for (int i = 0; i < kNumSkins; ++i)
+            if (kSkins[i].def == def) { any.push_back(&kSkins[i]); if (kSkins[i].rarity >= 4) good.push_back(&kSkins[i]); }
+        const auto& from = !good.empty() && rng() % 4 ? good : any;   // mostly the better finishes
+        if (from.empty()) return false;
+        const CatSkin* s = from[rng() % from.size()];
+        g.paint = s->paint;
+        const float hi = std::min(s->maxWear, std::max(s->minWear, 0.15f));
+        g.wear = s->minWear + (hi - s->minWear) * (float)(rng() % 1000) / 1000.f;
+        if (g.wear < 0.001f) g.wear = 0.001f;
+        g.seed = (int)(rng() % 1001);
+        return true;
+    };
+    PlayerRules lo;
+    lo.name = name;
+    for (int i = 0; i < kNumWeapons; ++i) {
+        const CatWeapon& w = kWeapons[i];
+        if (w.cat >= 5 || w.def == 57) continue;   // knives, gloves, Medi-Shot
+        GunSkin g;
+        if (!pickSkin(w.def, g)) continue;
+        const int team = WeaponTeam(w.def);
+        (team == 2 ? lo.t : team == 3 ? lo.ct : static_cast<Loadout&>(lo)).guns[w.def] = g;
+    }
+    std::vector<uint16_t> knives, gloves;
+    for (int i = 0; i < kNumWeapons; ++i) {
+        if (kWeapons[i].cat == 5 && kWeapons[i].def != 42 && kWeapons[i].def != 59) knives.push_back(kWeapons[i].def);
+        if (kWeapons[i].cat == 6) gloves.push_back(kWeapons[i].def);
+    }
+    for (int tries = 0; tries < 8 && !lo.knife.def && !knives.empty(); ++tries) {
+        const uint16_t d = knives[rng() % knives.size()];
+        GunSkin g;
+        if (pickSkin(d, g)) lo.knife = {d, g};
+    }
+    for (int tries = 0; tries < 8 && !lo.gloves.def && !gloves.empty(); ++tries) {
+        const uint16_t d = gloves[rng() % gloves.size()];
+        GunSkin g;
+        if (pickSkin(d, g)) lo.gloves = {d, g};
+    }
+    for (int team = 2; team <= 3; ++team) {
+        std::vector<const CatAgent*> a;
+        for (int i = 0; i < kNumAgents; ++i) if (kAgents[i].team == team) a.push_back(&kAgents[i]);
+        if (!a.empty()) (team == 2 ? lo.t : lo.ct).agent = a[rng() % a.size()]->model;
+    }
+    return lo;
+}
+
+static void LoadLoadouts() {
+    std::ifstream f(LoadoutsPath());
+    if (!f) {
+        // first start with loadouts: two random ones to start from
+        loadouts.push_back(RandomLoadout("Random loadout 1"));
+        loadouts.push_back(RandomLoadout("Random loadout 2"));
+        SaveLoadouts();
+        Log("loadouts: none yet - made 2 random ones (DemoTools2-loadouts.cfg)");
+        return;
+    }
+    std::string line;
+    PlayerRules* cur = nullptr;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream in(line);
+        std::string word;
+        in >> word;
+        if (word == "loadout") {
+            std::string name;
+            std::getline(in, name);
+            if (!name.empty() && name[0] == ' ') name.erase(0, 1);
+            loadouts.emplace_back();
+            cur = &loadouts.back();
+            cur->name = name.empty() ? "Loadout" : name;
+        } else if (cur) ReadItemLine(*cur, word, in);
+    }
+    Log("loadouts: %u loaded", (unsigned)loadouts.size());
 }
 
 void RequestSeek() {
@@ -1010,6 +1166,9 @@ static void ApplyWeapon(void* ent, uint8_t* item, uint32_t handle, uint64_t xuid
         if (hud && wm && hm && !SameModel(wm, hm)) {
             // e.g. a swapped knife: the first-person model is still the old knife. Have it made again (what the game
             // does itself when a knife's model changes), at most 3 times per change.
+            // (3 per 10 s: the game makes the first-person model again from the demo after jumps and weapon switches,
+            // so a lifetime limit left the default knife in first person after a few jumps)
+            if (u.hudRemoves >= 3 && now >= u.hudRemoveAt + 9000) u.hudRemoves = 0;
             if (now >= u.hudRemoveAt && u.hudRemoves < 3) {
                 ++u.hudRemoves;
                 u.hudRemoveAt = now + 1000;
@@ -1246,79 +1405,137 @@ static int g_lastDemoVer = 0, g_lastGameVer = 0;
 
 // Local animation data only works for demos recorded with this CS2 version. An older demo's own animation data
 // doesn't match the game's any more, and switching crashes CS2 in its animation system (2.1.1 report:
-// animationsystem.dll / resourcesystem.dll right after the switch, on a demo 2-3 months old).
+// animationsystem.dll / resourcesystem.dll right after the switch, on a demo 2-3 months old). So older demos use
+// "mixed" animation data instead (game.h): the demo keeps its own data for every model it has, and only the models
+// DemoTools2 adds get CS2's own. That doesn't touch what the demo recorded, so it is tried in demos of any age.
+static int ModelMode();
+static void MixCrash(EXCEPTION_POINTERS* ep);
 static void CheckDemoVersion(ULONGLONG now, bool force) {
     if (!force && now < g_demoCheckAt) return;
     g_demoCheckAt = now + 1000;
     int dv = 0, gv = 0;
     int r = Game::DemoIsCurrent(&dv, &gv);
+    if (r >= 0) demoCurrent = r;
     if (r >= 0 && (dv != g_lastDemoVer || gv != g_lastGameVer)) {
         g_lastDemoVer = dv; g_lastGameVer = gv;
-        Log("demo version %d, game version %d: %s", dv, gv, r == 1 ? "same - any knife/glove model can be used" :
-            g_animBad.count(dv) ? "older demo, crashed before - only knife/glove models someone in this demo has" :
-            g_animOk.count(dv) ? "older demo, worked before - any knife/glove model can be used" :
-            gv - dv <= settings.anyModelVersionsBack ? "older demo - any knife/glove model will be tried" :
-            "much older demo - only knife/glove models someone in this demo has (others would crash CS2)");
+        const int mode = ModelMode();
+        const int assets = Game::DemoAnimAssets();
+        char table[64];
+        if (assets < 0) std::snprintf(table, sizeof table, "animation table unknown");
+        else if (assets == 0) std::snprintf(table, sizeof table, "no animation table (recorded before CS2 had one)");
+        else std::snprintf(table, sizeof table, "animation table with %d entries", assets);
+        Log("demo version %d, game version %d, %s: %s", dv, gv, table,
+            r == 1 ? "same - any knife/glove/agent model can be used" :
+            mode == 2 ? (g_mixOk.count(dv) ? "older demo, worked before - any model can be used (CS2's own animation data only for added models)"
+                                           : "older demo - any model will be tried (CS2's own animation data only for added models)") :
+            mode == 1 ? (g_animOk.count(dv) ? "older demo, worked before - any knife/glove/agent model can be used"
+                                            : "older demo - any knife/glove/agent model will be tried") :
+            g_mixBad.count(dv) || g_animBad.count(dv) ? "older demo, crashed before - only models someone in this demo has"
+                                                      : "much older demo - only models someone in this demo has (others would crash CS2)");
     }
-    if (r >= 0) demoCurrent = r;
 }
 
 bool anyModelBlocked = false;
 static int g_animTestVersion = 0;      // older-demo version being tried right now
+static bool g_animTestMixed = false;   // ... with mixed animation data (else the global switch)
 static ULONGLONG g_animTestSince = 0;
 
-// May this demo use CS2's own animation data (needed for knife/glove models the demo doesn't have)?
-// Same version: yes. Older: yes if it worked before for that version, no if it crashed before, otherwise try it
-// when it's at most any_model_versions_back versions old (1.3.2: a demo one version old was refused for no reason).
-static bool LocalAnimAllowed() {
-    if (demoCurrent == 1 || settings.anyModelOldDemos) return true;
-    if (demoCurrent != 0 || g_lastDemoVer <= 0) return false;
-    if (g_animBad.count(g_lastDemoVer)) return false;
-    if (g_animOk.count(g_lastDemoVer)) return true;
-    return g_lastGameVer - g_lastDemoVer <= settings.anyModelVersionsBack;
+// How models the demo doesn't have can be used now: 0 not at all, 1 the global switch (CS2's own animation data for
+// everything), 2 mixed (CS2's own only for those models).
+// Same version: the global switch (what always worked there). Older: mixed unless it crashed before for that version;
+// then the old rules - the global switch if it worked before for that version, never if it crashed, otherwise tried
+// when the demo is at most any_model_versions_back versions old.
+static int ModelMode() {
+    if (demoCurrent == 1) return 1;
+    if (demoCurrent == 0 && g_lastDemoVer > 0 && settings.mixOldDemos && Game::CanMixAnimData() && !g_mixBad.count(g_lastDemoVer)) return 2;
+    if (settings.anyModelOldDemos) return 1;
+    if (demoCurrent != 0 || g_lastDemoVer <= 0) return 0;
+    if (g_animBad.count(g_lastDemoVer)) return 0;
+    if (g_animOk.count(g_lastDemoVer)) return 1;
+    return g_lastGameVer - g_lastDemoVer <= settings.anyModelVersionsBack ? 1 : 0;
 }
+static bool LocalAnimAllowed() { return ModelMode() != 0; }
 
 // Called every pass while a model outside the demo is in use: a demo restart or the console can set it back.
 static bool LocalAnimContextReady(void*, ULONGLONG now) {
-    if (!LocalAnimAllowed()) return false;
-    bool ok = Game::UseLocalAnimData();
+    const int mode = ModelMode();
+    if (!mode) return false;
+    bool ok;
+    if (mode == 2) {
+        OnCrash(MixCrash);
+        if (Game::AnimDataSwitched()) Game::RestoreAnimData();
+        ok = Game::UseMixedAnimData(true);
+    } else {
+        if (Game::MixedAnimData()) Game::UseMixedAnimData(false);
+        ok = Game::UseLocalAnimData();
+    }
     if (ok && !g_animCtxOk) {
-        Breadcrumb("demo playback switched to local animation data");
-        if (demoCurrent == 0 && !g_animOk.count(g_lastDemoVer) && !g_animTestVersion) {
+        Breadcrumb(mode == 2 ? "demo playback: mixed animation data" : "demo playback switched to local animation data");
+        const bool known = mode == 2 ? g_mixOk.count(g_lastDemoVer) != 0 : g_animOk.count(g_lastDemoVer) != 0;
+        if (demoCurrent == 0 && !known && !g_animTestVersion) {
             // First time for this older version: leave a note; if CS2 crashes now, the next start reads it.
             std::ofstream t(AnimTestPath(), std::ios::trunc);
-            t << g_lastDemoVer << "\n";
+            t << (mode == 2 ? "mixed " : "") << g_lastDemoVer << (mode == 2 ? " 5" : "") << "\n";
             g_animTestVersion = g_lastDemoVer;
+            g_animTestMixed = mode == 2;
             g_animTestSince = now;
-            Log("trying CS2's own animation data in this demo (version %d, game %d) - if CS2 crashes now, DemoTools2 won't do it "
-                "again for this demo version", g_lastDemoVer, g_lastGameVer);
+            Log(mode == 2 ? "adding models to this demo (version %d, game %d) with CS2's own animation data for them only - if CS2 "
+                            "crashes now, DemoTools2 won't do it again for this demo version"
+                          : "trying CS2's own animation data in this demo (version %d, game %d) - if CS2 crashes now, DemoTools2 "
+                            "won't do it again for this demo version",
+                g_lastDemoVer, g_lastGameVer);
         }
     }
     g_animCtxOk = ok;
     return ok;
 }
 
+// From the crash handler: CS2 crashed while making a graph's animation data with mixed on - that version is marked
+// for the next start (even after it passed the 30 s; 2.2.1 report: crash 80 s in, after a seek). Plain WinAPI only.
+static void MixCrash(EXCEPTION_POINTERS* ep) {
+    static volatile LONG once = 0;
+    if (!Game::MixedAnimData() || g_lastDemoVer <= 0 || !Game::CrashInAnimDataMix(*ep->ContextRecord)) return;
+    if (InterlockedExchange(&once, 1)) return;
+    char line[48];
+    const int n = std::snprintf(line, sizeof line, "mixed %d 5\n", g_lastDemoVer);
+    HANDLE f = CreateFileA(AnimTestPath().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0;
+    WriteFile(f, line, (DWORD)n, &w, nullptr);
+    CloseHandle(f);
+    Log("this crash happened while CS2 made animation data with models added to the demo (version %d): next start, "
+        "that demo version goes back to models someone in it has", g_lastDemoVer);
+}
+
 // Called every pass: after 30 s without a crash the older version counts as working.
 static void AnimTestCheck(ULONGLONG now) {
     if (!g_animTestVersion) return;
-    if (!Game::AnimDataSwitched()) {   // switched back before the 30 s (demo ended, rule removed): no verdict yet
+    if (!(g_animTestMixed ? Game::MixedAnimData() : Game::AnimDataSwitched())) {   // off again before the 30 s: no verdict yet
         if (now - g_animTestSince < 30000) { DeleteFileA(AnimTestPath().c_str()); g_animTestVersion = 0; }
         return;
     }
     if (now - g_animTestSince < 30000) return;
-    g_animOk.insert(g_animTestVersion);
+    if (g_animTestMixed) {
+        int own = 0, demo = 0;
+        Game::MixedAnimCounts(own, demo);
+        g_mixOk.insert(g_animTestVersion);
+        Log("added models work in demos of version %d (mixed animation data: %d graph(s) with CS2's own data, %d with the demo's) - remembered",
+            g_animTestVersion, own, demo);
+    } else {
+        g_animOk.insert(g_animTestVersion);
+        Log("CS2's own animation data works in demos of version %d - remembered", g_animTestVersion);
+    }
     DeleteFileA(AnimTestPath().c_str());
-    Log("CS2's own animation data works in demos of version %d - remembered", g_animTestVersion);
     g_animTestVersion = 0;
     Save();
 }
 
 static const char* NoModelNote(const char* what) {
-    static char buf[200];
+    static char buf[220];
     if (!LocalAnimAllowed())
         std::snprintf(buf, sizeof(buf), "This demo is %d CS2 versions old%s: only %s models someone in this demo has can be used "
                       "(others crash CS2). They are marked 'in this demo'.", g_lastGameVer - g_lastDemoVer,
-                      g_animBad.count(g_lastDemoVer) ? " and CS2 crashed with other models before" : "", what);
+                      g_mixBad.count(g_lastDemoVer) || g_animBad.count(g_lastDemoVer) ? " and CS2 crashed with other models before" : "", what);
     else
         std::snprintf(buf, sizeof(buf), "This CS2 version can't use %s models nobody in the demo has (see DemoTools2.log).", what);
     return buf;
@@ -1567,6 +1784,7 @@ void OnFrameStage(int stage) {
         g_knivesSeen.clear(); knivesInDemo.clear(); g_glovesSeen.clear(); glovesInDemo.clear(); g_agentsSeen.clear(); g_agentsSetByUs.clear(); agentsInDemo.clear(); g_agentLoads.clear();
         // and put CS2's animation setting back, so the next demo (maybe an older one) loads with its own data.
         if (Game::AnimDataSwitched()) { Game::RestoreAnimData(); g_animCtxOk = false; }
+        if (Game::MixedAnimData()) { Game::UseMixedAnimData(false); g_animCtxOk = false; }
         demoCurrent = -1;
         g_lastDemoVer = g_lastGameVer = 0;
         anyModelBlocked = false;
@@ -1574,12 +1792,14 @@ void OnFrameStage(int stage) {
     } else {
         CheckDemoVersion(GetTickCount64(), demoCurrent < 0);
         AnimTestCheck(GetTickCount64());
-        anyModelBlocked = !LocalAnimAllowed();
-        if (Game::AnimDataSwitched() && demoCurrent == 0 && !LocalAnimAllowed()) {
+        const int mode = ModelMode();
+        anyModelBlocked = mode == 0;
+        if (Game::AnimDataSwitched() && demoCurrent == 0 && mode != 1) {
             Game::RestoreAnimData();
             g_animCtxOk = false;
             Breadcrumb("older demo: animation setting put back");
         }
+        if (Game::MixedAnimData() && mode != 2) { Game::UseMixedAnimData(false); g_animCtxOk = false; }
     }
     if (!demoPlaying || !settings.enabled) {
         g_weapons.clear();

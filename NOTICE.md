@@ -20,3 +20,8 @@ The parts below are not covered by the DemoTools2 licence notice. They belong to
 Item, sticker, charm and agent names and numbers in `src/catalog.gen.h` and `src/extras.gen.h` come from Counter-Strike 2's
 game files. Counter-Strike 2, CS2, Steam and Valve are trademarks of Valve Corporation. DemoTools2 is not affiliated with or
 endorsed by Valve Corporation or the advancedfx / HLAE project.
+
+The picture addresses in `src/images.gen.h` (where Steam's image servers keep each item's picture) were collected from
+[ByMykel's CSGO-API](https://github.com/ByMykel/CSGO-API) (MIT License, Copyright (c) ByMykel) by `tools/gen_images.py`.
+The pictures themselves are not included: DemoTools2 downloads each one from Steam's image servers the first time it is
+shown and keeps it in its `cache\pictures` folder. They belong to Valve Corporation.

@@ -21,6 +21,7 @@ struct Clip {
     std::string label;            // file name (no extension): "03_round07_2k_ak47"
     std::string summary;          // "2 kills - ak47 (HS), ak47"
     bool on = true;
+    int povStart = -1;            // auto cinematic: the clip starts with it and the POV starts at this tick (-1: none)
 };
 
 struct Settings {
@@ -43,6 +44,12 @@ struct Settings {
     int recorder = 0;             // Rec_Hlae or Rec_DTRecord (remembered in DemoTools2-record.cfg)
     bool sound = true;            // record the game sound (both recorders: CS2's own movie sound, in the same pass)
     bool samePass = true;         // (no longer used: DTRecord records like HLAE, at a fixed step; kept for old settings)
+    // Auto cinematic: before the POV, the camera flies from a wide shot into the player's eyes (Cine::CineBegin)
+    int cine = 0;                 // 0 off, 1 before the first kill only, 2 before every clip
+    float cineSeconds = 3.f;      // how long the flight is (added before the clip)
+    int cineStyle = 0;            // 0 fly in, 1 orbit in, 2 drone drop, 3 front reveal
+    float cineDistance = 420.f, cineHeight = 150.f;   // where it starts (game units from the player)
+    bool cineWide = true;         // 4:3 / 5:4 game: the flight is drawn as a true 16:9 picture (and the video is 16:9)
 };
 
 struct Scan {
@@ -91,7 +98,8 @@ std::string RecorderFor(int recorder, std::string* why);
 // "" or why HLAE's recording looks broken in this CS2: it recorded nothing this session, or CS2 crashed last session
 // while it started recording (for the window: suggests DTRecord).
 std::string HlaeWarning();
-void SaveSettings();                       // the recorder choice
+void SaveSettings();                       // the recorder choice, the auto cinematic
+void CinePreview();                        // window: fly into the watched player's eyes now (no recording)
 bool AutoFindFailed();                    // looked for the playing demo's file and didn't find it
 bool GameSize(int& w, int& h);           // CS2's window (what HLAE records), false if not found
 bool StretchSize(int w, int h, int& outW, int& outH);   // the 16:9 size for a 4:3 / 5:4 game size (false: not needed)
